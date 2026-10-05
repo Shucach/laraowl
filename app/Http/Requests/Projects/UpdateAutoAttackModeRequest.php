@@ -45,6 +45,7 @@ class UpdateAutoAttackModeRequest extends FormRequest
             'quiet_error_rate_threshold' => ['required', 'numeric', 'min:0', 'max:100'],
             'manual_cooldown_minutes' => ['required', 'integer', 'min:0', 'max:1440'],
             'reenable_cooldown_minutes' => ['required', 'integer', 'min:0', 'max:1440'],
+            'manual_release_minutes' => ['required', 'integer', 'min:0', 'max:10080'],
         ];
     }
 }

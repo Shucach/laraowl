@@ -38,6 +38,11 @@ class AutoAttackModeEvaluator
 
     public const CRITERION_FIREWALL_SPIKE = 'firewall_spike';
 
+    /**
+     * Minutes traffic metrics may stay unreadable before the outage is audited and alerted.
+     */
+    public const METRICS_FAILURE_GRACE_MINUTES = 5;
+
     public function __construct(
         protected CloudflareService $cloudflareService,
         protected AttackModeService $attackModeService,
@@ -70,7 +75,7 @@ class AutoAttackModeEvaluator
         $snapshot = $this->metrics->snapshot($project, $config, $now);
 
         if ($snapshot === null) {
-            $this->attackModeService->fail($project, AttackModeEvent::SOURCE_AUTOMATIC, 'Could not read traffic metrics, attack mode left unchanged. Cloudflare analytics or Laraowl telemetry is unavailable.');
+            $this->metricsUnavailable($project, $now);
 
             return self::OUTCOME_FAILED;
         }
@@ -78,6 +83,32 @@ class AutoAttackModeEvaluator
         return $isActive
             ? $this->evaluateDisable($project, $config, $snapshot, $now)
             : $this->evaluateEnable($project, $config, $snapshot, $now);
+    }
+
+    /**
+     * Note unreadable traffic metrics; only an outage that outlasts the grace
+     * period is audited and alerted, as Cloudflare analytics fail briefly now
+     * and then and the next run usually reads them again.
+     */
+    protected function metricsUnavailable(Project $project, CarbonInterface $now): void
+    {
+        $error = 'Could not read traffic metrics, attack mode left unchanged. '
+            .($this->metrics->lastError() ?? 'Cloudflare analytics or Laraowl telemetry is unavailable.');
+        $failedSince = $this->attackModeService->state($project)['metrics_failed_since'] ?? null;
+
+        if ($failedSince === null) {
+            $this->attackModeService->touch($project, ['metrics_failed_since' => $now->toIso8601String(), 'last_error' => $error]);
+
+            return;
+        }
+
+        if ($this->attackModeService->minutesSince($failedSince, $now) < self::METRICS_FAILURE_GRACE_MINUTES) {
+            $this->attackModeService->touch($project, ['last_error' => $error]);
+
+            return;
+        }
+
+        $this->attackModeService->fail($project, AttackModeEvent::SOURCE_AUTOMATIC, $error);
     }
 
     /**
@@ -93,6 +124,7 @@ class AutoAttackModeEvaluator
             'last_evaluated_at' => $now->toIso8601String(),
             'quiet_since' => null,
             'last_error' => null,
+            'metrics_failed_since' => null,
         ]);
 
         $trigger = $this->enableTrigger($config, $snapshot);
@@ -141,23 +173,32 @@ class AutoAttackModeEvaluator
             'last_evaluated_at' => $now->toIso8601String(),
             'quiet_since' => $quietSince,
             'last_error' => null,
+            'metrics_failed_since' => null,
         ]);
 
-        if ($state['source'] !== AttackModeEvent::SOURCE_AUTOMATIC) {
+        $activeMinutes = $this->attackModeService->minutesSince($state['changed_at'], $now);
+        $isManual = $state['source'] !== AttackModeEvent::SOURCE_AUTOMATIC;
+        $releaseMinutes = (int) $config['manual_release_minutes'];
+
+        if ($isManual && ($releaseMinutes === 0 || ($activeMinutes !== null && $activeMinutes < $releaseMinutes))) {
             if ($isQuiet) {
-                $this->attackModeService->suppress($project, 'Traffic is quiet, but attack mode was enabled manually and is never disabled by automation.', $metrics);
+                $this->attackModeService->suppress($project, $releaseMinutes === 0
+                    ? 'Traffic is quiet, but attack mode was enabled manually and is never disabled by automation.'
+                    : "Traffic is quiet, but attack mode was enabled manually less than {$releaseMinutes} minutes ago.", $metrics);
             }
 
             return self::OUTCOME_MANUAL_OVERRIDE;
         }
 
-        $activeMinutes = $this->attackModeService->minutesSince($state['changed_at'], $now);
-
         if (! $isQuiet || ($activeMinutes !== null && $activeMinutes < $config['min_active_minutes'])) {
             return self::OUTCOME_HOLDING;
         }
 
-        return $this->attackModeService->change($project, false, AttackModeEvent::SOURCE_AUTOMATIC, "Traffic has been back to normal for {$quietWindow} consecutive minutes.", $metrics)
+        $reason = $isManual
+            ? "Traffic has been back to normal for {$quietWindow} consecutive minutes, more than {$releaseMinutes} minutes after a manual enable."
+            : "Traffic has been back to normal for {$quietWindow} consecutive minutes.";
+
+        return $this->attackModeService->change($project, false, AttackModeEvent::SOURCE_AUTOMATIC, $reason, $metrics)
             ? self::OUTCOME_DISABLED
             : self::OUTCOME_FAILED;
     }

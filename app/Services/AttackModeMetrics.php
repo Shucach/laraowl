@@ -44,7 +44,12 @@ class AttackModeMetrics
     /**
      * How long a computed baseline is reused.
      */
-    public const BASELINE_CACHE_SECONDS = 300;
+    public const BASELINE_CACHE_SECONDS = 1800;
+
+    /**
+     * How long the last computed baseline stands in when a fresh one cannot be read.
+     */
+    public const BASELINE_FALLBACK_SECONDS = 21600;
 
     /**
      * Most recent completed minutes left out of the snapshot, as Cloudflare's analytics still fill them in.
@@ -57,6 +62,14 @@ class AttackModeMetrics
     public const MITIGATION_TOLERANCE = 1.5;
 
     public function __construct(protected CloudflareService $cloudflareService) {}
+
+    /**
+     * Why Cloudflare analytics could not be read during the last snapshot.
+     */
+    public function lastError(): ?string
+    {
+        return $this->cloudflareService->lastError();
+    }
 
     /**
      * Snapshot of the minutes Cloudflare has completed analytics for, or null when Cloudflare or telemetry is unavailable.
@@ -73,10 +86,9 @@ class AttackModeMetrics
         $windowMinutes = max((int) $config['spike_window_minutes'], (int) $config['quiet_window_minutes'], 1);
         $since = $until->copy()->subMinutes($windowMinutes);
 
-        $traffic = $this->cloudflareService->getMinuteTraffic($project, $since, $until);
-        $baseline = $this->baseline($project, $until);
+        $traffic = $this->minuteTraffic($project, $since, $until);
 
-        if ($traffic === null || $baseline === null) {
+        if ($traffic === null || ($baseline = $this->baseline($project, $until)) === null) {
             return null;
         }
 
@@ -96,9 +108,9 @@ class AttackModeMetrics
 
         for ($minute = $since->toImmutable(); $minute->lt($until); $minute = $minute->addMinute()) {
             $key = $minute->format('Y-m-d H:i');
-            $requests = $traffic['requests'][$key] ?? 0;
-            $mitigated = $traffic['mitigated'][$key] ?? 0;
-            $firewall = $traffic['firewall'][$key] ?? ['count' => 0, 'ips' => []];
+            $requests = $traffic[$key]['requests'] ?? 0;
+            $mitigated = $traffic[$key]['mitigated'] ?? 0;
+            $firewall = $traffic[$key]['firewall'] ?? ['count' => 0, 'ips' => []];
 
             $minutes[$key] = [
                 'requests' => $requests,
@@ -145,7 +157,7 @@ class AttackModeMetrics
         $counts = $this->cloudflareService->getMinuteRequests($project, $baselineSince, $baselineUntil);
 
         if ($counts === null) {
-            return null;
+            return Cache::get("{$cacheKey}_fallback");
         }
 
         try {
@@ -153,7 +165,7 @@ class AttackModeMetrics
         } catch (Throwable $e) {
             Log::error('Attack mode baseline telemetry unavailable: '.$e->getMessage());
 
-            return null;
+            return Cache::get("{$cacheKey}_fallback");
         }
 
         $baseline = [
@@ -164,8 +176,54 @@ class AttackModeMetrics
         ];
 
         Cache::put($cacheKey, $baseline, self::BASELINE_CACHE_SECONDS);
+        Cache::put("{$cacheKey}_fallback", $baseline, self::BASELINE_FALLBACK_SECONDS);
 
         return $baseline;
+    }
+
+    /**
+     * Cloudflare traffic per minute between $since and $until, or null when it cannot be read.
+     *
+     * Minutes before $until are complete, so they are cached and only the
+     * minutes not seen yet are queried. This keeps each run to a few minutes
+     * of analytics instead of the whole quiet window, well within Cloudflare's
+     * GraphQL rate limit budget.
+     *
+     * @return array<string, array{requests: int, mitigated: int, firewall: array{count: int, ips: array<int, string>}}>|null
+     */
+    protected function minuteTraffic(Project $project, CarbonInterface $since, CarbonInterface $until): ?array
+    {
+        $cacheKey = "attack_mode_minutes_{$project->id}_".md5($project->settings['cloudflare']['zone_id'] ?? '');
+        $cached = Cache::get($cacheKey, []);
+        $fetchFrom = $since->toImmutable();
+
+        while ($fetchFrom->lt($until) && isset($cached[$fetchFrom->format('Y-m-d H:i')])) {
+            $fetchFrom = $fetchFrom->addMinute();
+        }
+
+        if ($fetchFrom->lt($until)) {
+            $traffic = $this->cloudflareService->getMinuteTraffic($project, $fetchFrom, $until);
+
+            if ($traffic === null) {
+                return null;
+            }
+
+            for ($minute = $fetchFrom; $minute->lt($until); $minute = $minute->addMinute()) {
+                $key = $minute->format('Y-m-d H:i');
+                $cached[$key] = [
+                    'requests' => $traffic['requests'][$key] ?? 0,
+                    'mitigated' => $traffic['mitigated'][$key] ?? 0,
+                    'firewall' => $traffic['firewall'][$key] ?? ['count' => 0, 'ips' => []],
+                ];
+            }
+        }
+
+        $sinceKey = $since->format('Y-m-d H:i');
+        $minutes = array_filter($cached, fn (string $key) => $key >= $sinceKey, ARRAY_FILTER_USE_KEY);
+
+        Cache::put($cacheKey, $minutes, now()->addHours(2));
+
+        return $minutes;
     }
 
     /**

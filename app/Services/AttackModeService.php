@@ -46,6 +46,7 @@ class AttackModeService
         'quiet_error_rate_threshold' => 3,
         'manual_cooldown_minutes' => 30,
         'reenable_cooldown_minutes' => 10,
+        'manual_release_minutes' => 60,
     ];
 
     public function __construct(
@@ -66,7 +67,7 @@ class AttackModeService
     /**
      * The locally stored attack mode state.
      *
-     * @return array{attack_mode: bool, source: string|null, changed_at: string|null, reason: string|null, metrics: array<string, mixed>|null, manual_disabled_at: string|null, auto_disabled_at: string|null, last_evaluated_at: string|null, quiet_since: string|null, last_error: string|null}
+     * @return array{attack_mode: bool, source: string|null, changed_at: string|null, reason: string|null, metrics: array<string, mixed>|null, manual_disabled_at: string|null, auto_disabled_at: string|null, last_evaluated_at: string|null, quiet_since: string|null, last_error: string|null, metrics_failed_since: string|null}
      */
     public function state(Project $project): array
     {
@@ -82,6 +83,7 @@ class AttackModeService
             'last_evaluated_at' => null,
             'quiet_since' => null,
             'last_error' => null,
+            'metrics_failed_since' => null,
         ], $firewall['attack_mode_state'] ?? [], [
             'attack_mode' => (bool) ($firewall['attack_mode'] ?? false),
         ]);
@@ -145,8 +147,9 @@ class AttackModeService
     /**
      * Adopt a security level that was changed outside Laraowl (e.g. the Cloudflare dashboard).
      *
-     * An external change is treated as manual: an enabled mode is never
-     * disabled by automation and a disabled one starts the manual cooldown.
+     * An external change is treated as manual: an enabled mode is only
+     * disabled by automation after the manual release time and a disabled
+     * one starts the manual cooldown.
      */
     public function adoptExternalChange(Project $project, bool $enabled): void
     {

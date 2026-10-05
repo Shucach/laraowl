@@ -9,6 +9,8 @@ use App\Models\RecordRollup;
 use App\Models\User;
 use App\Services\AttackModeMetrics;
 use App\Services\AttackModeService;
+use App\Services\AutoAttackModeEvaluator;
+use App\Services\CloudflareService;
 use Illuminate\Http\Client\Request;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\Http;
@@ -39,6 +41,14 @@ class FakeCloudflareZone
     public bool $patchIgnored = false;
 
     public bool $analyticsFails = false;
+
+    /** Answer GraphQL queries like a depleted rate limit budget. */
+    public bool $budgetDepleted = false;
+
+    public int $analyticsQueries = 0;
+
+    /** @var array<int, array{since: string, until: string}> Ranges of the traffic window queries */
+    public array $windowQueries = [];
 
     /** Deny firewallEventsAdaptiveGroups like a Free plan zone. */
     public bool $firewallGroupsDenied = false;
@@ -109,6 +119,16 @@ class FakeCloudflareZone
             }
 
             if (str_ends_with($url, '/graphql')) {
+                $this->analyticsQueries++;
+
+                if ($this->budgetDepleted) {
+                    return Http::response(['data' => null, 'errors' => [[
+                        'message' => 'Rate limiter budget depleted. Please try again after 5 minutes.',
+                        'path' => null,
+                        'extensions' => ['code' => 'budget'],
+                    ]]]);
+                }
+
                 if ($this->analyticsFails) {
                     return Http::response(['errors' => [['message' => 'unavailable']]], 500);
                 }
@@ -126,6 +146,10 @@ class FakeCloudflareZone
                 }
 
                 $isWindow = str_contains($request['query'], 'firewallEventsAdaptive');
+
+                if ($isWindow) {
+                    $this->windowQueries[] = ['since' => $request['variables']['since'], 'until' => $request['variables']['until']];
+                }
                 $requests = $isWindow ? $this->requests : $this->baseline;
 
                 if (! str_contains($request['query'], 'securityAction_notin: $challenges')) {
@@ -499,6 +523,7 @@ test('zones without grouped firewall analytics fall back to raw firewall events'
     expect($this->zone->level)->toBe('high')
         ->and($project->attackModeEvents()->count())->toBe(0);
 
+    $this->travel(1)->minutes();
     $this->zone->requests[minuteKey(1)] = 5000;
     $this->zone->firewall[minuteKey(1)] = collect(range(1, 12))->mapWithKeys(fn ($i) => ["7.7.7.{$i}" => 11])->all();
 
@@ -666,8 +691,8 @@ test('a new high risk waf event keeps an automatic mode active', function () {
     expect($this->zone->level)->toBe('under_attack');
 });
 
-test('a manually enabled mode is never disabled by automation', function () {
-    $project = autoAttackProject();
+test('a manually enabled mode is never disabled by automation without a release time', function () {
+    $project = autoAttackProject(['manual_release_minutes' => 0]);
     $user = User::first();
 
     $this->actingAs($user)
@@ -685,7 +710,49 @@ test('a manually enabled mode is never disabled by automation', function () {
     expect($this->zone->level)->toBe('under_attack')
         ->and($this->zone->patches)->toBe(1)
         ->and($project->attackModeEvents()->pluck('action')->all())->toBe(['enabled', 'suppressed'])
-        ->and($project->attackModeEvents()->latest('id')->first()->reason)->toContain('enabled manually');
+        ->and($project->attackModeEvents()->latest('id')->first()->reason)->toContain('never disabled by automation');
+});
+
+test('a manually enabled mode is disabled once traffic is quiet after the release time', function () {
+    $project = autoAttackProject(['manual_release_minutes' => 60]);
+
+    $this->actingAs(User::first())
+        ->post(autoAttackRoute('firewall.attack-mode.toggle', $project), ['enabled' => true])
+        ->assertSessionHasNoErrors();
+
+    $this->zone->withBaseline(120, 50);
+    $this->travel(59)->minutes();
+    runAutoAttackMode();
+
+    expect($this->zone->level)->toBe('under_attack')
+        ->and($project->attackModeEvents()->latest('id')->first()->reason)->toContain('enabled manually less than 60 minutes ago');
+
+    $this->travel(1)->minutes();
+    runAutoAttackMode();
+
+    $state = attackState($project);
+
+    expect($this->zone->level)->toBe('high')
+        ->and($state['attack_mode'])->toBeFalse()
+        ->and($state['attack_mode_state']['source'])->toBe('automatic')
+        ->and($state['attack_mode_state']['reason'])->toContain('after a manual enable');
+});
+
+test('a manually enabled mode stays on after the release time while traffic is not quiet', function () {
+    $project = autoAttackProject(['manual_release_minutes' => 60]);
+
+    $this->actingAs(User::first())
+        ->post(autoAttackRoute('firewall.attack-mode.toggle', $project), ['enabled' => true])
+        ->assertSessionHasNoErrors();
+
+    $this->zone->withBaseline(120, 50);
+    $this->travel(90)->minutes();
+    $this->zone->requests[minuteKey(2)] = 100;
+    $this->zone->mitigated[minuteKey(2)] = 10;
+    runAutoAttackMode();
+
+    expect($this->zone->level)->toBe('under_attack')
+        ->and(attackState($project)['attack_mode_state']['source'])->toBe('manual');
 });
 
 test('a manual disable pauses automatic enabling for the cooldown', function () {
@@ -781,6 +848,8 @@ test('unavailable cloudflare or telemetry leaves the mode unchanged', function (
     $this->zone->{$failure} = true;
 
     runAutoAttackMode();
+    $this->travel(AutoAttackModeEvaluator::METRICS_FAILURE_GRACE_MINUTES)->minutes();
+    runAutoAttackMode();
     runAutoAttackMode();
 
     expect($this->zone->level)->toBe('under_attack')
@@ -791,6 +860,68 @@ test('unavailable cloudflare or telemetry leaves the mode unchanged', function (
     'security level unreadable' => ['readFails'],
     'analytics unavailable' => ['analyticsFails'],
 ]);
+
+test('a brief analytics outage is not audited and clears once metrics are read again', function () {
+    $project = autoAttackProject();
+    $this->zone->withBaseline(120, 50);
+    $this->zone->analyticsFails = true;
+
+    runAutoAttackMode();
+    $this->travel(AutoAttackModeEvaluator::METRICS_FAILURE_GRACE_MINUTES - 1)->minutes();
+    runAutoAttackMode();
+
+    expect($project->attackModeEvents()->count())->toBe(0)
+        ->and(attackState($project)['attack_mode_state']['last_error'])->toContain('Could not read traffic metrics');
+
+    $this->zone->analyticsFails = false;
+    runAutoAttackMode();
+
+    expect(attackState($project)['attack_mode_state']['metrics_failed_since'])->toBeNull()
+        ->and(attackState($project)['attack_mode_state']['last_error'])->toBeNull();
+
+    $this->zone->analyticsFails = true;
+    $this->travel(1)->minutes();
+    runAutoAttackMode();
+
+    expect($project->attackModeEvents()->count())->toBe(0);
+});
+
+test('a depleted cloudflare analytics budget pauses queries until it recovers', function () {
+    $project = autoAttackProject();
+    $this->zone->withBaseline(120, 50);
+    runAutoAttackMode();
+
+    $this->zone->budgetDepleted = true;
+    $this->travel(1)->minutes();
+    runAutoAttackMode();
+    $queries = $this->zone->analyticsQueries;
+
+    $this->travel(CloudflareService::GRAPHQL_RATE_LIMIT_PAUSE_MINUTES - 1)->minutes();
+    runAutoAttackMode();
+
+    expect($this->zone->analyticsQueries)->toBe($queries)
+        ->and(attackState($project)['attack_mode_state']['last_error'])->toContain('rate limit reached')
+        ->and($project->attackModeEvents()->count())->toBe(0);
+
+    $this->zone->budgetDepleted = false;
+    $this->travel(1)->minutes();
+    runAutoAttackMode();
+
+    expect($this->zone->analyticsQueries)->toBe($queries + 1)
+        ->and(attackState($project)['attack_mode_state']['last_error'])->toBeNull();
+});
+
+test('only minutes not read before are queried from cloudflare', function () {
+    autoAttackProject(['quiet_window_minutes' => 60]);
+    $this->zone->withBaseline(120, 50);
+
+    runAutoAttackMode();
+    $this->travel(1)->minutes();
+    runAutoAttackMode();
+
+    expect($this->zone->windowQueries)->toHaveCount(2)
+        ->and(Carbon::parse($this->zone->windowQueries[1]['until'])->diffInMinutes(Carbon::parse($this->zone->windowQueries[1]['since'])))->toBe(-1.0);
+});
 
 test('a security level read that keeps timing out is retried and audited once as a timeout', function () {
     $project = autoAttackProject();

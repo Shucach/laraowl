@@ -37,7 +37,17 @@ class CloudflareService
     public const SECURITY_LEVEL_ATTEMPTS = 2;
 
     /**
-     * The error message of the last failed attack mode toggle or security level read.
+     * Times a GraphQL query is attempted when Cloudflare times out or fails with a 5xx.
+     */
+    public const GRAPHQL_ATTEMPTS = 2;
+
+    /**
+     * Minutes GraphQL queries are held back after Cloudflare reports the rate limit budget depleted.
+     */
+    public const GRAPHQL_RATE_LIMIT_PAUSE_MINUTES = 5;
+
+    /**
+     * The error message of the last failed attack mode toggle, security level read or GraphQL query.
      */
     protected ?string $lastError = null;
 
@@ -506,7 +516,7 @@ GQL;
             $response = $this->graphqlRequest($project, $this->minuteTrafficQuery(grouped: true), $variables);
 
             if (! $this->deniesFirewallAccess($response)) {
-                $zone = $this->zoneFromResponse($response);
+                $zone = $this->zoneFromResponse($project, $response);
 
                 if ($zone === null) {
                     return null;
@@ -710,30 +720,46 @@ GQL;
      */
     protected function graphql(Project $project, string $query, array $variables): ?array
     {
-        return $this->zoneFromResponse($this->graphqlRequest($project, $query, $variables));
+        return $this->zoneFromResponse($project, $this->graphqlRequest($project, $query, $variables));
     }
 
     /**
      * Send a zone-scoped GraphQL query, or return null when it cannot be sent.
      *
+     * Timeouts and 5xx responses are retried. While Cloudflare's rate limit
+     * budget is depleted no query is sent, so the budget can recover.
+     *
      * @param  array<string, mixed>  $variables
      */
     protected function graphqlRequest(Project $project, string $query, array $variables): ?Response
     {
+        $this->lastError = null;
+
         if (! $this->isConfigured($project)) {
+            $this->lastError = 'Cloudflare is not connected.';
+
             return null;
         }
 
         $settings = $project->settings['cloudflare'];
 
+        if (Cache::has($this->graphqlPauseKey($settings['api_token']))) {
+            $this->lastError = $this->graphqlRateLimitError();
+
+            return null;
+        }
+
         try {
             return Http::withToken($settings['api_token'])
+                ->retry(self::GRAPHQL_ATTEMPTS, 1000, fn (Throwable $e) => $e instanceof ConnectionException
+                    || ($e instanceof RequestException && $e->response->serverError()), throw: false)
                 ->post('https://api.cloudflare.com/client/v4/graphql', [
                     'query' => $query,
                     'variables' => ['zoneTag' => $settings['zone_id']] + $variables,
                 ]);
         } catch (\Exception $e) {
             Log::error('Cloudflare GraphQL Exception: '.$e->getMessage());
+            $this->lastError = 'Cloudflare analytics request failed: '.Str::limit($e->getMessage(), 150);
 
             return null;
         }
@@ -742,21 +768,46 @@ GQL;
     /**
      * The zone node of a GraphQL response, or null when the request failed.
      *
+     * A depleted rate limit budget pauses further queries with the same token.
+     *
      * @return array<string, mixed>|null
      */
-    protected function zoneFromResponse(?Response $response): ?array
+    protected function zoneFromResponse(Project $project, ?Response $response): ?array
     {
         if ($response === null) {
             return null;
         }
 
-        if (! $response->successful() || ! empty($response->json('errors'))) {
-            Log::error('Cloudflare GraphQL Request Failed: '.$response->body());
+        if ($response->successful() && empty($response->json('errors'))) {
+            return $response->json('data.viewer.zones.0') ?? [];
+        }
+
+        Log::error('Cloudflare GraphQL Request Failed: '.$response->status().' - '.$response->body());
+
+        $isRateLimited = $response->status() === 429
+            || collect($response->json('errors') ?? [])->contains(fn (array $error) => ($error['extensions']['code'] ?? null) === 'budget');
+
+        if ($isRateLimited) {
+            Cache::put($this->graphqlPauseKey($project->settings['cloudflare']['api_token']), true, now()->addMinutes(self::GRAPHQL_RATE_LIMIT_PAUSE_MINUTES));
+            $this->lastError = $this->graphqlRateLimitError();
 
             return null;
         }
 
-        return $response->json('data.viewer.zones.0') ?? [];
+        $error = $response->json('errors.0.message');
+        $this->lastError = "Cloudflare analytics returned HTTP {$response->status()}".(is_string($error) ? ': '.Str::limit($error, 100) : '').'.';
+
+        return null;
+    }
+
+    protected function graphqlPauseKey(string $token): string
+    {
+        return 'cloudflare_graphql_paused_'.md5($token);
+    }
+
+    protected function graphqlRateLimitError(): string
+    {
+        return 'Cloudflare analytics rate limit reached, queries paused for '.self::GRAPHQL_RATE_LIMIT_PAUSE_MINUTES.' minutes.';
     }
 
     /**

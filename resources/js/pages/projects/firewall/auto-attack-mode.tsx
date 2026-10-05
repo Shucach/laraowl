@@ -41,6 +41,7 @@ type AutoAttackModeConfig = {
     quiet_error_rate_threshold: number;
     manual_cooldown_minutes: number;
     reenable_cooldown_minutes: number;
+    manual_release_minutes: number;
 };
 
 type ThresholdKey = Exclude<keyof AutoAttackModeConfig, 'enabled'>;
@@ -56,6 +57,7 @@ type AttackModeState = {
     last_evaluated_at: string | null;
     quiet_since: string | null;
     last_error: string | null;
+    metrics_failed_since: string | null;
 };
 
 type AttackModeEvent = {
@@ -146,7 +148,7 @@ const sections: { title: string; description: string; fields: Field[] }[] = [
     {
         title: 'Automatic Disable',
         description:
-            "Only modes enabled by automation are disabled, once every condition holds for the whole quiet window. Under Attack Mode's own challenges are not counted as traffic.",
+            "Modes enabled by automation, and manual ones after the manual release time, are disabled once every condition holds for the whole quiet window. Under Attack Mode's own challenges are not counted as traffic.",
         fields: [
             {
                 key: 'min_active_minutes',
@@ -186,7 +188,7 @@ const sections: { title: string; description: string; fields: Field[] }[] = [
     {
         title: 'Flap Protection',
         description:
-            'Cooldowns that keep the mode from switching back and forth.',
+            'Cooldowns that keep the mode from switching back and forth. After the release time a manually enabled mode is disabled like an automatic one once traffic is quiet; 0 keeps it on until disabled manually.',
         fields: [
             {
                 key: 'manual_cooldown_minutes',
@@ -196,6 +198,11 @@ const sections: { title: string; description: string; fields: Field[] }[] = [
             {
                 key: 'reenable_cooldown_minutes',
                 label: 'Re-enable after auto disable',
+                unit: 'min',
+            },
+            {
+                key: 'manual_release_minutes',
+                label: 'Release manual enable after',
                 unit: 'min',
             },
         ],
@@ -490,7 +497,8 @@ export default function FirewallAutoAttackMode({
                                         Checks traffic every minute and switches
                                         Cloudflare Under Attack Mode on and off
                                         automatically. A mode enabled manually
-                                        is never disabled by automation.
+                                        is only disabled by automation once the
+                                        manual release time has passed.
                                     </p>
                                 </div>
                                 <div className="flex items-center gap-6">
