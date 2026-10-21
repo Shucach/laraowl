@@ -43,6 +43,8 @@ services:
     image: laraowl:${APP_VERSION:-latest}
     restart: unless-stopped
     command: php artisan schedule:work
+    # Reaps the runInBackground() commands that schedule:run leaves orphaned
+    init: true
     environment:
       IS_WORKER: "true"
     env_file:

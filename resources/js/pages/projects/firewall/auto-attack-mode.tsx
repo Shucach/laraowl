@@ -27,6 +27,7 @@ type AutoAttackModeConfig = {
     spike_window_minutes: number;
     threat_ratio_threshold: number;
     error_rate_threshold: number;
+    origin_failure_rate_threshold: number;
     unique_ip_multiplier: number;
     waf_events_threshold: number;
     waf_unique_ips_threshold: number;
@@ -41,7 +42,6 @@ type AutoAttackModeConfig = {
     quiet_error_rate_threshold: number;
     manual_cooldown_minutes: number;
     reenable_cooldown_minutes: number;
-    manual_release_minutes: number;
 };
 
 type ThresholdKey = Exclude<keyof AutoAttackModeConfig, 'enabled'>;
@@ -129,6 +129,19 @@ const sections: { title: string; description: string; fields: Field[] }[] = [
         ],
     },
     {
+        title: 'Origin Not Responding',
+        description:
+            'Enable when the origin leaves this share of requests without a response (Cloudflare 499/5xx) for the consecutive minutes of a traffic spike, above its request rate. No baseline is involved. This criterion is critical and bypasses the re-enable cooldown.',
+        fields: [
+            {
+                key: 'origin_failure_rate_threshold',
+                label: 'Requests without response',
+                unit: '%',
+                step: '0.1',
+            },
+        ],
+    },
+    {
         title: 'Cloudflare Firewall Spike',
         description:
             "Enable on a burst of block/challenge events in one minute, counted above the zone's usual volume.",
@@ -148,7 +161,7 @@ const sections: { title: string; description: string; fields: Field[] }[] = [
     {
         title: 'Automatic Disable',
         description:
-            "Modes enabled by automation, and manual ones after the manual release time, are disabled once every condition holds for the whole quiet window. Under Attack Mode's own challenges are not counted as traffic.",
+            "Only modes enabled by automation are disabled, once every condition holds for the whole quiet window. A mode enabled manually stays on until disabled manually. Under Attack Mode's own challenges are not counted as traffic, and the 5xx share includes requests the origin left without a response.",
         fields: [
             {
                 key: 'min_active_minutes',
@@ -188,7 +201,7 @@ const sections: { title: string; description: string; fields: Field[] }[] = [
     {
         title: 'Flap Protection',
         description:
-            'Cooldowns that keep the mode from switching back and forth. After the release time a manually enabled mode is disabled like an automatic one once traffic is quiet; 0 keeps it on until disabled manually.',
+            'Cooldowns that keep the mode from switching back and forth.',
         fields: [
             {
                 key: 'manual_cooldown_minutes',
@@ -198,11 +211,6 @@ const sections: { title: string; description: string; fields: Field[] }[] = [
             {
                 key: 'reenable_cooldown_minutes',
                 label: 'Re-enable after auto disable',
-                unit: 'min',
-            },
-            {
-                key: 'manual_release_minutes',
-                label: 'Release manual enable after',
                 unit: 'min',
             },
         ],
@@ -497,8 +505,7 @@ export default function FirewallAutoAttackMode({
                                         Checks traffic every minute and switches
                                         Cloudflare Under Attack Mode on and off
                                         automatically. A mode enabled manually
-                                        is only disabled by automation once the
-                                        manual release time has passed.
+                                        is never disabled by automation.
                                     </p>
                                 </div>
                                 <div className="flex items-center gap-6">

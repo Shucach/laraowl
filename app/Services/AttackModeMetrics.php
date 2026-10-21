@@ -23,6 +23,9 @@ use Throwable;
  * The threat ratio and firewall spikes only count what Cloudflare mitigated
  * beyond the zone's usual volume, so rules that block bots or countries around
  * the clock do not read as an attack.
+ *
+ * The origin failure rate is also read at the edge: an overloaded origin stops
+ * answering before its requests ever reach Laraowl telemetry.
  */
 class AttackModeMetrics
 {
@@ -78,7 +81,7 @@ class AttackModeMetrics
      * events are Laraowl's own and are counted up to $now.
      *
      * @param  array<string, bool|int|float>  $config
-     * @return array{minutes: array<string, array{requests: int, mitigated: int, threat_ratio: float, error_rate: float, unique_ips: int, firewall_events: int, firewall_unique_ips: int}>, until: string, baseline_requests: float|null, baseline_mitigated: float|null, usual_mitigated: float, baseline_unique_ips: float|null, waf_events: int, waf_unique_ips: int, quiet_waf_events: int}|null
+     * @return array{minutes: array<string, array{requests: int, mitigated: int, threat_ratio: float, error_rate: float, origin_failure_rate: float, unique_ips: int, firewall_events: int, firewall_unique_ips: int}>, until: string, baseline_requests: float|null, baseline_mitigated: float|null, usual_mitigated: float, baseline_unique_ips: float|null, waf_events: int, waf_unique_ips: int, quiet_waf_events: int}|null
      */
     public function snapshot(Project $project, array $config, CarbonInterface $now): ?array
     {
@@ -110,6 +113,7 @@ class AttackModeMetrics
             $key = $minute->format('Y-m-d H:i');
             $requests = $traffic[$key]['requests'] ?? 0;
             $mitigated = $traffic[$key]['mitigated'] ?? 0;
+            $failed = $traffic[$key]['failed'] ?? 0;
             $firewall = $traffic[$key]['firewall'] ?? ['count' => 0, 'ips' => []];
 
             $minutes[$key] = [
@@ -117,6 +121,7 @@ class AttackModeMetrics
                 'mitigated' => $mitigated,
                 'threat_ratio' => $this->percentage(max(0, $mitigated - $usualMitigated), max($requests, $mitigated)),
                 'error_rate' => $errorRates[$key] ?? 0.0,
+                'origin_failure_rate' => $this->percentage(min($failed, $requests), $requests),
                 'unique_ips' => $uniqueIps[$key] ?? 0,
                 'firewall_events' => $firewall['count'],
                 'firewall_unique_ips' => count($firewall['ips']),
@@ -189,7 +194,7 @@ class AttackModeMetrics
      * of analytics instead of the whole quiet window, well within Cloudflare's
      * GraphQL rate limit budget.
      *
-     * @return array<string, array{requests: int, mitigated: int, firewall: array{count: int, ips: array<int, string>}}>|null
+     * @return array<string, array{requests: int, mitigated: int, failed?: int, firewall: array{count: int, ips: array<int, string>}}>|null
      */
     protected function minuteTraffic(Project $project, CarbonInterface $since, CarbonInterface $until): ?array
     {
@@ -213,6 +218,7 @@ class AttackModeMetrics
                 $cached[$key] = [
                     'requests' => $traffic['requests'][$key] ?? 0,
                     'mitigated' => $traffic['mitigated'][$key] ?? 0,
+                    'failed' => $traffic['failed'][$key] ?? 0,
                     'firewall' => $traffic['firewall'][$key] ?? ['count' => 0, 'ips' => []],
                 ];
             }

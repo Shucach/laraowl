@@ -171,6 +171,27 @@ class AlertService
     }
 
     /**
+     * Notify that automation held back enabling attack mode although the site is failing.
+     *
+     * @param  array<string, mixed>  $metrics
+     */
+    public function notifyAttackModeSuppressed(Project $project, string $reason, array $metrics): void
+    {
+        $title = '⏸️ Under Attack Mode not enabled';
+        $fields = ['Project' => $project->name];
+
+        foreach ($metrics as $name => $value) {
+            if ($value !== null && ! is_array($value)) {
+                $fields[str($name)->headline()->toString()] = $value;
+            }
+        }
+
+        foreach ($this->enabledRules($project, 'attack_mode') as $rule) {
+            $this->dispatchAlert($rule, $title, $reason, $fields, $project->dashboardUrl());
+        }
+    }
+
+    /**
      * Notify that attack mode automation could not act.
      *
      * The message is kept stable so repeated failures are throttled per rule.

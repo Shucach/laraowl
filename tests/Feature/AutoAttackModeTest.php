@@ -63,6 +63,9 @@ class FakeCloudflareZone
     /** @var array<string, int> Requests mitigated by the zone's own rules */
     public array $mitigated = [];
 
+    /** @var array<string, int> Requests the origin left without a response (499/5xx) */
+    public array $failed = [];
+
     /** @var array<string, int> Challenges issued by the security level, e.g. Under Attack Mode */
     public array $challenges = [];
 
@@ -164,6 +167,8 @@ class FakeCloudflareZone
                 ];
 
                 if ($isWindow) {
+                    $zone['failed'] = $this->groups($this->failed);
+
                     // Raw events carry one sampled row per IP and minute, weighted by sampleInterval
                     $zone['firewall'] = collect($this->firewall)->flatMap(fn (array $ips, string $minute) => collect($ips)
                         ->map(fn (int $count, string $ip) => $isGrouped
@@ -297,6 +302,17 @@ function spikeMinute(FakeCloudflareZone $zone, string $minute, int $requests = 1
     $zone->requests[$minute] = $requests;
     $zone->mitigated[$minute] = (int) ($requests * 0.15);
     $zone->firewall[$minute] = ['1.1.1.1' => (int) ($requests * 0.08), '2.2.2.2' => (int) ($requests * 0.07)];
+}
+
+/**
+ * Minutes at the usual request rate in which the origin left the given share of requests unanswered.
+ */
+function failingOrigin(FakeCloudflareZone $zone, array $minutesAgo, int $requests = 1000, float $failedShare = 0.8): void
+{
+    foreach ($minutesAgo as $ago) {
+        $zone->requests[minuteKey($ago)] = $requests;
+        $zone->failed[minuteKey($ago)] = (int) ($requests * $failedShare);
+    }
 }
 
 function autoEnabledState(int $minutesAgo): array
@@ -691,8 +707,8 @@ test('a new high risk waf event keeps an automatic mode active', function () {
     expect($this->zone->level)->toBe('under_attack');
 });
 
-test('a manually enabled mode is never disabled by automation without a release time', function () {
-    $project = autoAttackProject(['manual_release_minutes' => 0]);
+test('a manually enabled mode is never disabled by automation', function () {
+    $project = autoAttackProject();
     $user = User::first();
 
     $this->actingAs($user)
@@ -704,7 +720,7 @@ test('a manually enabled mode is never disabled by automation without a release 
     $this->zone->withBaseline(120, 50);
     $this->travel(60)->minutes();
     runAutoAttackMode();
-    $this->travel(1)->minutes();
+    $this->travel(6)->hours();
     runAutoAttackMode();
 
     expect($this->zone->level)->toBe('under_attack')
@@ -713,7 +729,7 @@ test('a manually enabled mode is never disabled by automation without a release 
         ->and($project->attackModeEvents()->latest('id')->first()->reason)->toContain('never disabled by automation');
 });
 
-test('a manually enabled mode is disabled once traffic is quiet after the release time', function () {
+test('a stored manual release time no longer lets automation disable a manual mode', function () {
     $project = autoAttackProject(['manual_release_minutes' => 60]);
 
     $this->actingAs(User::first())
@@ -721,37 +737,24 @@ test('a manually enabled mode is disabled once traffic is quiet after the releas
         ->assertSessionHasNoErrors();
 
     $this->zone->withBaseline(120, 50);
-    $this->travel(59)->minutes();
+    $this->travel(3)->hours();
     runAutoAttackMode();
 
     expect($this->zone->level)->toBe('under_attack')
-        ->and($project->attackModeEvents()->latest('id')->first()->reason)->toContain('enabled manually less than 60 minutes ago');
-
-    $this->travel(1)->minutes();
-    runAutoAttackMode();
-
-    $state = attackState($project);
-
-    expect($this->zone->level)->toBe('high')
-        ->and($state['attack_mode'])->toBeFalse()
-        ->and($state['attack_mode_state']['source'])->toBe('automatic')
-        ->and($state['attack_mode_state']['reason'])->toContain('after a manual enable');
+        ->and(attackState($project)['attack_mode_state']['source'])->toBe('manual');
 });
 
-test('a manually enabled mode stays on after the release time while traffic is not quiet', function () {
-    $project = autoAttackProject(['manual_release_minutes' => 60]);
-
-    $this->actingAs(User::first())
-        ->post(autoAttackRoute('firewall.attack-mode.toggle', $project), ['enabled' => true])
-        ->assertSessionHasNoErrors();
-
+test('a mode enabled outside laraowl is never disabled by automation', function () {
+    $this->zone->level = 'under_attack';
+    $project = autoAttackProject();
     $this->zone->withBaseline(120, 50);
-    $this->travel(90)->minutes();
-    $this->zone->requests[minuteKey(2)] = 100;
-    $this->zone->mitigated[minuteKey(2)] = 10;
+
+    runAutoAttackMode();
+    $this->travel(3)->hours();
     runAutoAttackMode();
 
     expect($this->zone->level)->toBe('under_attack')
+        ->and($this->zone->patches)->toBe(0)
         ->and(attackState($project)['attack_mode_state']['source'])->toBe('manual');
 });
 
@@ -1089,4 +1092,89 @@ test('the auto attack mode page shows the current state and history', function (
             ->has('events', 1)
             ->where('events.0.reason', 'Traffic spike')
         );
+});
+
+test('an origin failing at the usual request rate enables attack mode without a baseline spike', function () {
+    $project = autoAttackProject();
+    $this->zone->withBaseline(120, 1000);
+    failingOrigin($this->zone, [1, 2, 3]);
+
+    runAutoAttackMode();
+
+    $state = attackState($project);
+
+    expect($this->zone->level)->toBe('under_attack')
+        ->and($state['attack_mode_state']['reason'])->toContain('80% of requests without a response')
+        ->and($state['attack_mode_state']['metrics']['origin_failure_rate'])->toEqual(80);
+});
+
+test('origin failures below the threshold or for too few minutes do not enable attack mode', function (array $minutesAgo, float $failedShare, int $requests) {
+    autoAttackProject();
+    $this->zone->withBaseline(120, 1000);
+    failingOrigin($this->zone, $minutesAgo, $requests, $failedShare);
+
+    runAutoAttackMode();
+
+    expect($this->zone->level)->toBe('high')
+        ->and($this->zone->patches)->toBe(0);
+})->with([
+    'below the failure threshold' => [[1, 2, 3], 0.15, 1000],
+    'fewer consecutive minutes' => [[1, 2], 0.8, 1000],
+    'below the request rate threshold' => [[1, 2, 3], 1.0, 250],
+]);
+
+test('an origin failure bypasses the re-enable cooldown after an automatic disable', function () {
+    $project = autoAttackProject(firewallSettings: [
+        'attack_mode' => false,
+        'attack_mode_state' => ['source' => AttackModeEvent::SOURCE_AUTOMATIC, 'auto_disabled_at' => now()->subMinutes(2)->toIso8601String()],
+    ]);
+    $this->zone->withBaseline(120, 1000);
+    failingOrigin($this->zone, [1, 2, 3]);
+
+    runAutoAttackMode();
+
+    expect($this->zone->level)->toBe('under_attack')
+        ->and(attackState($project)['attack_mode_state']['source'])->toBe('automatic');
+});
+
+test('an origin failure during the manual cooldown is suppressed and alerted once', function () {
+    $project = autoAttackProject(firewallSettings: [
+        'attack_mode' => false,
+        'attack_mode_state' => ['source' => AttackModeEvent::SOURCE_MANUAL, 'manual_disabled_at' => now()->subMinutes(5)->toIso8601String()],
+    ]);
+    $rule = $project->alertRules()->create(['name' => 'Attack', 'event_type' => 'attack_mode', 'is_enabled' => true, 'settings' => ['throttle_period' => 0]]);
+    $rule->integrations()->attach(Integration::create([
+        'project_id' => $project->id, 'type' => 'webhook', 'name' => 'Hook', 'data' => ['url' => 'https://example.test/hook'], 'is_enabled' => true,
+    ])->id);
+    $this->zone->withBaseline(120, 1000);
+    failingOrigin($this->zone, [1, 2, 3]);
+
+    runAutoAttackMode();
+    $this->travel(1)->minutes();
+    failingOrigin($this->zone, [1, 2, 3]);
+    runAutoAttackMode();
+
+    expect($this->zone->level)->toBe('high')
+        ->and($project->attackModeEvents()->pluck('action')->all())->toBe(['suppressed']);
+
+    expect(collect(Http::recorded())->filter(fn (array $pair) => str_contains($pair[0]->url(), 'example.test/hook')))->toHaveCount(1);
+    Http::assertSent(fn (Request $request) => $request->url() === 'https://example.test/hook'
+        && str_contains(json_encode($request->data()), 'Under Attack Mode not enabled')
+        && str_contains(json_encode($request->data()), 'disabled manually less than 30 minutes ago'));
+});
+
+test('an automatic mode stays on while the origin keeps failing requests', function () {
+    $this->zone->level = 'under_attack';
+    autoAttackProject(firewallSettings: autoEnabledState(60));
+    $this->zone->withBaseline(120, 1000);
+
+    foreach (range(1, 15) as $ago) {
+        $this->zone->requests[minuteKey($ago)] = 500;
+    }
+
+    $this->zone->failed[minuteKey(1)] = 50;
+
+    runAutoAttackMode();
+
+    expect($this->zone->level)->toBe('under_attack');
 });

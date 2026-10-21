@@ -30,9 +30,13 @@ class AutoAttackModeEvaluator
     public const OUTCOME_FAILED = 'failed';
 
     /**
-     * The WAF criterion is critical and may bypass the re-enable cooldown.
+     * The WAF and origin failure criteria are critical and may bypass the re-enable cooldown.
      */
     public const CRITERION_WAF_EVENTS = 'waf_events';
+
+    public const CRITERION_ORIGIN_FAILURE = 'origin_failure';
+
+    public const CRITICAL_CRITERIA = [self::CRITERION_WAF_EVENTS, self::CRITERION_ORIGIN_FAILURE];
 
     public const CRITERION_TRAFFIC_SPIKE = 'traffic_spike';
 
@@ -47,6 +51,7 @@ class AutoAttackModeEvaluator
         protected CloudflareService $cloudflareService,
         protected AttackModeService $attackModeService,
         protected AttackModeMetrics $metrics,
+        protected AlertService $alertService,
     ) {}
 
     public function evaluate(Project $project, ?CarbonInterface $now = null): string
@@ -136,14 +141,19 @@ class AutoAttackModeEvaluator
         $sinceManualDisable = $this->attackModeService->minutesSince($state['manual_disabled_at'], $now);
 
         if ($sinceManualDisable !== null && $sinceManualDisable < $config['manual_cooldown_minutes']) {
-            $this->attackModeService->suppress($project, "{$trigger['label']} detected, but attack mode was disabled manually less than {$config['manual_cooldown_minutes']} minutes ago.", $metrics);
+            $reason = "{$trigger['label']} detected, but attack mode was disabled manually less than {$config['manual_cooldown_minutes']} minutes ago.";
+
+            // The site is already down, so the people who disabled the mode must hear about it
+            if ($this->attackModeService->suppress($project, $reason, $metrics) && $trigger['criterion'] === self::CRITERION_ORIGIN_FAILURE) {
+                $this->alertService->notifyAttackModeSuppressed($project, $trigger['reason'].' '.$reason, $metrics);
+            }
 
             return self::OUTCOME_SUPPRESSED;
         }
 
         $sinceAutoDisable = $this->attackModeService->minutesSince($state['auto_disabled_at'], $now);
 
-        if ($trigger['criterion'] !== self::CRITERION_WAF_EVENTS
+        if (! in_array($trigger['criterion'], self::CRITICAL_CRITERIA, true)
             && $sinceAutoDisable !== null
             && $sinceAutoDisable < $config['reenable_cooldown_minutes']) {
             $this->attackModeService->suppress($project, "{$trigger['label']} detected, but attack mode was disabled automatically less than {$config['reenable_cooldown_minutes']} minutes ago.", $metrics);
@@ -176,35 +186,28 @@ class AutoAttackModeEvaluator
             'metrics_failed_since' => null,
         ]);
 
-        $activeMinutes = $this->attackModeService->minutesSince($state['changed_at'], $now);
-        $isManual = $state['source'] !== AttackModeEvent::SOURCE_AUTOMATIC;
-        $releaseMinutes = (int) $config['manual_release_minutes'];
-
-        if ($isManual && ($releaseMinutes === 0 || ($activeMinutes !== null && $activeMinutes < $releaseMinutes))) {
+        // A manually enabled mode is only ever disabled manually
+        if ($state['source'] !== AttackModeEvent::SOURCE_AUTOMATIC) {
             if ($isQuiet) {
-                $this->attackModeService->suppress($project, $releaseMinutes === 0
-                    ? 'Traffic is quiet, but attack mode was enabled manually and is never disabled by automation.'
-                    : "Traffic is quiet, but attack mode was enabled manually less than {$releaseMinutes} minutes ago.", $metrics);
+                $this->attackModeService->suppress($project, 'Traffic is quiet, but attack mode was enabled manually and is never disabled by automation.', $metrics);
             }
 
             return self::OUTCOME_MANUAL_OVERRIDE;
         }
 
+        $activeMinutes = $this->attackModeService->minutesSince($state['changed_at'], $now);
+
         if (! $isQuiet || ($activeMinutes !== null && $activeMinutes < $config['min_active_minutes'])) {
             return self::OUTCOME_HOLDING;
         }
 
-        $reason = $isManual
-            ? "Traffic has been back to normal for {$quietWindow} consecutive minutes, more than {$releaseMinutes} minutes after a manual enable."
-            : "Traffic has been back to normal for {$quietWindow} consecutive minutes.";
-
-        return $this->attackModeService->change($project, false, AttackModeEvent::SOURCE_AUTOMATIC, $reason, $metrics)
+        return $this->attackModeService->change($project, false, AttackModeEvent::SOURCE_AUTOMATIC, "Traffic has been back to normal for {$quietWindow} consecutive minutes.", $metrics)
             ? self::OUTCOME_DISABLED
             : self::OUTCOME_FAILED;
     }
 
     /**
-     * The first matching enable criterion; the critical WAF criterion is checked first.
+     * The first matching enable criterion; the critical WAF and origin failure criteria are checked first.
      *
      * @param  array<string, bool|int|float>  $config
      * @param  array<string, mixed>  $snapshot
@@ -223,6 +226,16 @@ class AutoAttackModeEvaluator
 
         $spikeWindow = max(1, (int) $config['spike_window_minutes']);
         $spikeMinutes = array_slice($snapshot['minutes'], -$spikeWindow, null, true);
+
+        if (count($spikeMinutes) === $spikeWindow && $this->isOriginFailing($config, $spikeMinutes)) {
+            $latest = end($spikeMinutes);
+
+            return [
+                'criterion' => self::CRITERION_ORIGIN_FAILURE,
+                'label' => 'Origin failure',
+                'reason' => "The origin left {$latest['origin_failure_rate']}% of requests without a response (Cloudflare 499/5xx), at least {$config['origin_failure_rate_threshold']}% for {$spikeWindow} consecutive minutes.",
+            ];
+        }
 
         if (count($spikeMinutes) === $spikeWindow) {
             $signals = [];
@@ -270,6 +283,27 @@ class AutoAttackModeEvaluator
     }
 
     /**
+     * Whether the origin failed to answer its share of requests in every given minute.
+     *
+     * No baseline is involved: bots that hit the zone around the clock inflate
+     * it, while the origin may give up at the zone's usual request rate.
+     *
+     * @param  array<string, bool|int|float>  $config
+     * @param  array<string, array<string, int|float>>  $minutes
+     */
+    protected function isOriginFailing(array $config, array $minutes): bool
+    {
+        foreach ($minutes as $minute) {
+            if ($minute['requests'] <= $config['request_rate_threshold']
+                || ($minute['origin_failure_rate'] ?? 0) < $config['origin_failure_rate_threshold']) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /**
      * The supporting signal of a spiking minute, or null when the minute is not an attack.
      *
      * @param  array<string, bool|int|float>  $config
@@ -301,6 +335,7 @@ class AutoAttackModeEvaluator
      * Start of the current run of quiet minutes, or null when the latest minute is not quiet.
      *
      * Any new high/critical WAF event inside the quiet window breaks the run.
+     * The 5xx threshold also applies to requests the origin left unanswered.
      *
      * @param  array<string, bool|int|float>  $config
      * @param  array<string, mixed>  $snapshot
@@ -320,7 +355,8 @@ class AutoAttackModeEvaluator
         foreach (array_reverse($snapshot['minutes'], true) as $key => $minute) {
             $isQuiet = $minute['requests'] < $requestLimit
                 && $minute['threat_ratio'] < $config['quiet_threat_ratio_threshold']
-                && $minute['error_rate'] < $config['quiet_error_rate_threshold'];
+                && $minute['error_rate'] < $config['quiet_error_rate_threshold']
+                && ($minute['origin_failure_rate'] ?? 0) < $config['quiet_error_rate_threshold'];
 
             if (! $isQuiet) {
                 break;
@@ -353,6 +389,7 @@ class AutoAttackModeEvaluator
             'baseline_mitigated' => $snapshot['baseline_mitigated'],
             'threat_ratio' => $latest['threat_ratio'] ?? 0,
             'error_rate' => $latest['error_rate'] ?? 0,
+            'origin_failure_rate' => $latest['origin_failure_rate'] ?? 0,
             'unique_ips' => $latest['unique_ips'] ?? 0,
             'baseline_unique_ips' => $snapshot['baseline_unique_ips'],
             'waf_events' => $snapshot['waf_events'],

@@ -505,7 +505,10 @@ GQL;
      * back to raw firewallEventsAdaptive events, weighted by their sample
      * interval. That dataset returns at most 10000 events, newest first.
      *
-     * @return array{requests: array<string, int>, mitigated: array<string, int>, firewall: array<string, array{count: int, ips: array<int, string>}>}|null
+     * Failed requests are those the origin left without a response: the
+     * visitor gave up waiting (499) or the edge answered with a 5xx.
+     *
+     * @return array{requests: array<string, int>, mitigated: array<string, int>, failed: array<string, int>, firewall: array<string, array{count: int, ips: array<int, string>}>}|null
      */
     public function getMinuteTraffic(Project $project, CarbonInterface $since, CarbonInterface $until): ?array
     {
@@ -528,7 +531,10 @@ GQL;
                     'count' => (int) $group['count'],
                 ]);
 
-                return $this->minuteRequests($zone) + ['firewall' => $this->firewallBuckets($events->all())];
+                return $this->minuteRequests($zone) + [
+                    'failed' => $this->minuteCounts($zone['failed'] ?? []),
+                    'firewall' => $this->firewallBuckets($events->all()),
+                ];
             }
 
             Cache::put($groupsUnavailableKey, true, now()->addDay());
@@ -546,11 +552,14 @@ GQL;
             'count' => max(1, (int) ($event['sampleInterval'] ?? 1)),
         ]);
 
-        return $this->minuteRequests($zone) + ['firewall' => $this->firewallBuckets($events->all())];
+        return $this->minuteRequests($zone) + [
+            'failed' => $this->minuteCounts($zone['failed'] ?? []),
+            'firewall' => $this->firewallBuckets($events->all()),
+        ];
     }
 
     /**
-     * Edge requests plus firewall events, either as adaptive groups or as raw events.
+     * Edge requests, failed requests and firewall events, the latter either as adaptive groups or as raw events.
      */
     protected function minuteTrafficQuery(bool $grouped): string
     {
@@ -582,6 +591,14 @@ GQL;
           viewer {
             zones(filter: { zoneTag: \$zoneTag }) {
         {$this->requestGroups(1000)}
+              failed: httpRequestsAdaptiveGroups(
+                limit: 1000
+                filter: { datetime_geq: \$since, datetime_lt: \$until, AND: [{ OR: [{ securitySource_neq: "securitylevel" }, { securityAction_notin: \$challenges }] }, { OR: [{ edgeResponseStatus: 499 }, { edgeResponseStatus_geq: 500 }] }] }
+                orderBy: [datetimeMinute_ASC]
+              ) {
+                count
+                dimensions { datetimeMinute }
+              }
         {$firewall}
             }
           }

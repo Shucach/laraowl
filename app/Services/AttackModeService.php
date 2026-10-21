@@ -32,6 +32,7 @@ class AttackModeService
         'spike_window_minutes' => 3,
         'threat_ratio_threshold' => 10,
         'error_rate_threshold' => 10,
+        'origin_failure_rate_threshold' => 20,
         'unique_ip_multiplier' => 3,
         'waf_events_threshold' => 20,
         'waf_unique_ips_threshold' => 5,
@@ -46,7 +47,6 @@ class AttackModeService
         'quiet_error_rate_threshold' => 3,
         'manual_cooldown_minutes' => 30,
         'reenable_cooldown_minutes' => 10,
-        'manual_release_minutes' => 60,
     ];
 
     public function __construct(
@@ -147,9 +147,8 @@ class AttackModeService
     /**
      * Adopt a security level that was changed outside Laraowl (e.g. the Cloudflare dashboard).
      *
-     * An external change is treated as manual: an enabled mode is only
-     * disabled by automation after the manual release time and a disabled
-     * one starts the manual cooldown.
+     * An external change is treated as manual: an enabled mode is never
+     * disabled by automation and a disabled one starts the manual cooldown.
      */
     public function adoptExternalChange(Project $project, bool $enabled): void
     {
@@ -188,15 +187,19 @@ class AttackModeService
     /**
      * Record a transition that was held back, once per distinct reason in a row.
      *
+     * Returns whether the event was recorded rather than repeating the latest one.
+     *
      * @param  array<string, mixed>|null  $metrics
      */
-    public function suppress(Project $project, string $reason, ?array $metrics = null): void
+    public function suppress(Project $project, string $reason, ?array $metrics = null): bool
     {
         if ($this->repeatsLatestEvent($project, AttackModeEvent::ACTION_SUPPRESSED, $reason)) {
-            return;
+            return false;
         }
 
         $this->audit($project, AttackModeEvent::ACTION_SUPPRESSED, AttackModeEvent::SOURCE_AUTOMATIC, $reason, $metrics);
+
+        return true;
     }
 
     protected function repeatsLatestEvent(Project $project, string $action, string $reason): bool

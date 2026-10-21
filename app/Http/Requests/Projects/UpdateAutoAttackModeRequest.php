@@ -31,6 +31,7 @@ class UpdateAutoAttackModeRequest extends FormRequest
             'spike_window_minutes' => ['required', 'integer', 'min:1', 'max:60'],
             'threat_ratio_threshold' => ['required', 'numeric', 'min:0', 'max:100'],
             'error_rate_threshold' => ['required', 'numeric', 'min:0', 'max:100'],
+            'origin_failure_rate_threshold' => ['required', 'numeric', 'min:1', 'max:100'],
             'unique_ip_multiplier' => ['required', 'numeric', 'min:1', 'max:100'],
             'waf_events_threshold' => ['required', 'integer', 'min:1', 'max:100000'],
             'waf_unique_ips_threshold' => ['required', 'integer', 'min:1', 'max:100000'],
@@ -45,7 +46,6 @@ class UpdateAutoAttackModeRequest extends FormRequest
             'quiet_error_rate_threshold' => ['required', 'numeric', 'min:0', 'max:100'],
             'manual_cooldown_minutes' => ['required', 'integer', 'min:0', 'max:1440'],
             'reenable_cooldown_minutes' => ['required', 'integer', 'min:0', 'max:1440'],
-            'manual_release_minutes' => ['required', 'integer', 'min:0', 'max:10080'],
         ];
     }
 }
