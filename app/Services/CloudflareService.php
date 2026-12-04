@@ -47,6 +47,11 @@ class CloudflareService
     public const GRAPHQL_RATE_LIMIT_PAUSE_MINUTES = 5;
 
     /**
+     * Cache statuses of requests Cloudflare forwarded to the origin, whose response time tells how the origin copes.
+     */
+    public const ORIGIN_CACHE_STATUSES = ['dynamic', 'miss', 'bypass', 'expired'];
+
+    /**
      * The error message of the last failed attack mode toggle, security level read or GraphQL query.
      */
     protected ?string $lastError = null;
@@ -497,72 +502,94 @@ GQL;
      *
      * Adaptive group counts are already adjusted for Cloudflare's sampling.
      * Challenges issued by the security level itself (Under Attack Mode) are
-     * excluded, otherwise an active mode would keep its own traffic high.
+     * left out of the requests and counted on their own, so an active mode
+     * neither keeps its own traffic high nor hides an attack that goes on.
      * Returns null when the data cannot be read, so callers can tell an
      * outage apart from a quiet zone.
      *
      * Zones without access to firewallEventsAdaptiveGroups (Free plan) fall
      * back to raw firewallEventsAdaptive events, weighted by their sample
      * interval. That dataset returns at most 10000 events, newest first.
+     * Zones without access to the origin response time are read without it.
      *
      * Failed requests are those the origin left without a response: the
-     * visitor gave up waiting (499) or the edge answered with a 5xx.
+     * visitor gave up waiting (499) or the edge answered with a 5xx. The
+     * origin latency is the 95th percentile response time, in milliseconds,
+     * of the requests forwarded to the origin.
      *
-     * @return array{requests: array<string, int>, mitigated: array<string, int>, failed: array<string, int>, firewall: array<string, array{count: int, ips: array<int, string>}>}|null
+     * @return array{requests: array<string, int>, mitigated: array<string, int>, challenged: array<string, int>, failed: array<string, int>, latency: array<string, int>, firewall: array<string, array{count: int, ips: array<int, string>}>}|null
      */
     public function getMinuteTraffic(Project $project, CarbonInterface $since, CarbonInterface $until): ?array
     {
         $variables = $this->minuteVariables($since, $until);
-        $groupsUnavailableKey = 'cloudflare_firewall_groups_unavailable_'.($project->settings['cloudflare']['zone_id'] ?? '');
+        $zoneId = $project->settings['cloudflare']['zone_id'] ?? '';
+        $groupsUnavailableKey = "cloudflare_firewall_groups_unavailable_{$zoneId}";
+        $latencyUnavailableKey = "cloudflare_origin_latency_unavailable_{$zoneId}";
+        $grouped = ! Cache::has($groupsUnavailableKey);
+        $latency = ! Cache::has($latencyUnavailableKey);
 
-        if (! Cache::has($groupsUnavailableKey)) {
-            $response = $this->graphqlRequest($project, $this->minuteTrafficQuery(grouped: true), $variables);
+        // Each denied dataset is dropped once, so at most three queries are sent
+        do {
+            $response = $this->graphqlRequest($project, $this->minuteTrafficQuery($grouped, $latency), $variables);
+            $retry = false;
 
-            if (! $this->deniesFirewallAccess($response)) {
-                $zone = $this->zoneFromResponse($project, $response);
-
-                if ($zone === null) {
-                    return null;
-                }
-
-                $events = collect($zone['firewall'] ?? [])->map(fn (array $group) => [
-                    'datetime' => $group['dimensions']['datetimeMinute'],
-                    'ip' => (string) ($group['dimensions']['clientIP'] ?? ''),
-                    'count' => (int) $group['count'],
-                ]);
-
-                return $this->minuteRequests($zone) + [
-                    'failed' => $this->minuteCounts($zone['failed'] ?? []),
-                    'firewall' => $this->firewallBuckets($events->all()),
-                ];
+            if ($grouped && $this->deniesAccess($response, 'firewall')) {
+                Cache::put($groupsUnavailableKey, true, now()->addDay());
+                $grouped = false;
+                $retry = true;
             }
 
-            Cache::put($groupsUnavailableKey, true, now()->addDay());
-        }
+            if ($latency && $this->deniesAccess($response, 'latency')) {
+                Cache::put($latencyUnavailableKey, true, now()->addDay());
+                $latency = false;
+                $retry = true;
+            }
+        } while ($retry);
 
-        $zone = $this->graphql($project, $this->minuteTrafficQuery(grouped: false), $variables);
+        $zone = $this->zoneFromResponse($project, $response);
 
         if ($zone === null) {
             return null;
         }
 
-        $events = collect($zone['firewall'] ?? [])->map(fn (array $event) => [
-            'datetime' => $event['datetime'],
-            'ip' => (string) ($event['clientIP'] ?? ''),
-            'count' => max(1, (int) ($event['sampleInterval'] ?? 1)),
-        ]);
+        $events = collect($zone['firewall'] ?? [])->map(fn (array $row) => $grouped
+            ? [
+                'datetime' => $row['dimensions']['datetimeMinute'],
+                'ip' => (string) ($row['dimensions']['clientIP'] ?? ''),
+                'count' => (int) $row['count'],
+            ]
+            : [
+                'datetime' => $row['datetime'],
+                'ip' => (string) ($row['clientIP'] ?? ''),
+                'count' => max(1, (int) ($row['sampleInterval'] ?? 1)),
+            ]);
 
         return $this->minuteRequests($zone) + [
             'failed' => $this->minuteCounts($zone['failed'] ?? []),
+            'latency' => $this->minuteLatency($zone['latency'] ?? []),
             'firewall' => $this->firewallBuckets($events->all()),
         ];
     }
 
     /**
-     * Edge requests, failed requests and firewall events, the latter either as adaptive groups or as raw events.
+     * Edge requests, failed requests, origin latency and firewall events, the latter either as adaptive groups or as raw events.
      */
-    protected function minuteTrafficQuery(bool $grouped): string
+    protected function minuteTrafficQuery(bool $grouped, bool $latency = true): string
     {
+        $originCacheStatuses = json_encode(self::ORIGIN_CACHE_STATUSES);
+        $latencyGroups = $latency
+            ? <<<GQL
+              latency: httpRequestsAdaptiveGroups(
+                limit: 1000
+                filter: { datetime_geq: \$since, datetime_lt: \$until, cacheStatus_in: {$originCacheStatuses} }
+                orderBy: [datetimeMinute_ASC]
+              ) {
+                quantiles { originResponseDurationMsP95 }
+                dimensions { datetimeMinute }
+              }
+        GQL
+            : '';
+
         $firewall = $grouped
             ? <<<'GQL'
               firewall: firewallEventsAdaptiveGroups(
@@ -599,6 +626,7 @@ GQL;
                 count
                 dimensions { datetimeMinute }
               }
+        {$latencyGroups}
         {$firewall}
             }
           }
@@ -607,11 +635,14 @@ GQL;
     }
 
     /**
-     * Requests per minute, and those of them mitigated by the zone's own rules.
+     * Requests per minute, those of them mitigated by the zone's own rules,
+     * and the challenges issued by the security level.
      *
-     * Both leave out the challenges issued by the security level: Under Attack
-     * Mode challenges every visitor, and bots that keep retrying the challenge
-     * would otherwise hold the request rate of an active mode high.
+     * Requests and mitigations leave out the security level's challenges:
+     * Under Attack Mode challenges every visitor without clearance, and bots
+     * that keep retrying the challenge would otherwise hold the request rate
+     * of an active mode high. Those challenges are counted on their own, as
+     * the traffic that keeps hitting the zone while the mode is active.
      */
     protected function requestGroups(int $limit): string
     {
@@ -627,6 +658,14 @@ GQL;
               mitigated: httpRequestsAdaptiveGroups(
                 limit: {$limit}
                 filter: { datetime_geq: \$since, datetime_lt: \$until, securityAction_in: \$actions, securitySource_neq: "securitylevel" }
+                orderBy: [datetimeMinute_ASC]
+              ) {
+                count
+                dimensions { datetimeMinute }
+              }
+              challenged: httpRequestsAdaptiveGroups(
+                limit: {$limit}
+                filter: { datetime_geq: \$since, datetime_lt: \$until, securitySource: "securitylevel", securityAction_in: \$challenges }
                 orderBy: [datetimeMinute_ASC]
               ) {
                 count
@@ -649,26 +688,43 @@ GQL;
     }
 
     /**
-     * Whether Cloudflare refused the firewall dataset for this zone's plan.
+     * Whether Cloudflare refused the given aliased dataset of a query for this zone's plan.
      */
-    protected function deniesFirewallAccess(?Response $response): bool
+    protected function deniesAccess(?Response $response, string $alias): bool
     {
         return collect($response?->json('errors') ?? [])->contains(
             fn (array $error) => ($error['extensions']['code'] ?? null) === 'authz'
-                && in_array('firewall', $error['path'] ?? [], true)
+                && in_array($alias, $error['path'] ?? [], true)
         );
     }
 
     /**
      * @param  array<string, mixed>  $zone
-     * @return array{requests: array<string, int>, mitigated: array<string, int>}
+     * @return array{requests: array<string, int>, mitigated: array<string, int>, challenged: array<string, int>}
      */
     protected function minuteRequests(array $zone): array
     {
         return [
             'requests' => $this->minuteCounts($zone['requests'] ?? []),
             'mitigated' => $this->minuteCounts($zone['mitigated'] ?? []),
+            'challenged' => $this->minuteCounts($zone['challenged'] ?? []),
         ];
+    }
+
+    /**
+     * The 95th percentile origin response time per minute, in milliseconds.
+     *
+     * @param  array<int, array{quantiles: array{originResponseDurationMsP95: int|float|null}, dimensions: array{datetimeMinute: string}}>  $groups
+     * @return array<string, int>
+     */
+    protected function minuteLatency(array $groups): array
+    {
+        $latency = [];
+        foreach ($groups as $group) {
+            $latency[$this->minuteKey($group['dimensions']['datetimeMinute'])] = (int) round((float) ($group['quantiles']['originResponseDurationMsP95'] ?? 0));
+        }
+
+        return $latency;
     }
 
     /**
@@ -708,9 +764,9 @@ GQL;
     }
 
     /**
-     * Per-minute edge and mitigated request counts, used to build the traffic baseline.
+     * Per-minute edge, mitigated and security level challenged request counts, used to build the traffic baseline.
      *
-     * @return array{requests: array<string, int>, mitigated: array<string, int>}|null
+     * @return array{requests: array<string, int>, mitigated: array<string, int>, challenged: array<string, int>}|null
      */
     public function getMinuteRequests(Project $project, CarbonInterface $since, CarbonInterface $until): ?array
     {

@@ -28,6 +28,9 @@ type AutoAttackModeConfig = {
     threat_ratio_threshold: number;
     error_rate_threshold: number;
     origin_failure_rate_threshold: number;
+    origin_failure_window_minutes: number;
+    origin_latency_threshold_ms: number;
+    origin_latency_window_minutes: number;
     unique_ip_multiplier: number;
     waf_events_threshold: number;
     waf_unique_ips_threshold: number;
@@ -40,6 +43,7 @@ type AutoAttackModeConfig = {
     quiet_request_rate_threshold: number;
     quiet_threat_ratio_threshold: number;
     quiet_error_rate_threshold: number;
+    quiet_challenge_ratio_threshold: number;
     manual_cooldown_minutes: number;
     reenable_cooldown_minutes: number;
 };
@@ -131,13 +135,35 @@ const sections: { title: string; description: string; fields: Field[] }[] = [
     {
         title: 'Origin Not Responding',
         description:
-            'Enable when the origin leaves this share of requests without a response (Cloudflare 499/5xx) for the consecutive minutes of a traffic spike, above its request rate. No baseline is involved. This criterion is critical and bypasses the re-enable cooldown.',
+            'Enable when the origin leaves this share of requests without a response (Cloudflare 499/5xx) for consecutive minutes, above the traffic spike request rate. No baseline is involved. This criterion is critical and bypasses the re-enable cooldown.',
         fields: [
             {
                 key: 'origin_failure_rate_threshold',
                 label: 'Requests without response',
                 unit: '%',
                 step: '0.1',
+            },
+            {
+                key: 'origin_failure_window_minutes',
+                label: 'Consecutive minutes',
+                unit: 'min',
+            },
+        ],
+    },
+    {
+        title: 'Slow Origin',
+        description:
+            'Enable when the slowest 5% of requests forwarded to the origin (p95) take at least this long for consecutive minutes, above the traffic spike request rate. The response time climbs before the origin stops answering, so this fires before visitors see errors. This criterion is critical and bypasses the re-enable cooldown.',
+        fields: [
+            {
+                key: 'origin_latency_threshold_ms',
+                label: 'Response time p95',
+                unit: 'ms',
+            },
+            {
+                key: 'origin_latency_window_minutes',
+                label: 'Consecutive minutes',
+                unit: 'min',
             },
         ],
     },
@@ -161,7 +187,7 @@ const sections: { title: string; description: string; fields: Field[] }[] = [
     {
         title: 'Automatic Disable',
         description:
-            "Only modes enabled by automation are disabled, once every condition holds for the whole quiet window. A mode enabled manually stays on until disabled manually. Under Attack Mode's own challenges are not counted as traffic, and the 5xx share includes requests the origin left without a response.",
+            "Only modes enabled by automation are disabled, once every condition holds for the whole quiet window. A mode enabled manually stays on until disabled manually. Under Attack Mode's own challenges are not counted as traffic; they show whether an attack still hits the zone and must fall below their share of the zone's usual traffic. The 5xx share includes requests the origin left without a response, and the origin must answer faster than the slow origin threshold.",
         fields: [
             {
                 key: 'min_active_minutes',
@@ -196,6 +222,12 @@ const sections: { title: string; description: string; fields: Field[] }[] = [
                 unit: '%',
                 step: '0.1',
             },
+            {
+                key: 'quiet_challenge_ratio_threshold',
+                label: 'UAM challenges below usual traffic',
+                unit: '%',
+                step: '0.1',
+            },
         ],
     },
     {
@@ -221,10 +253,15 @@ const metricLabels: Record<string, string> = {
     minute: 'Minute',
     requests_per_minute: 'Requests / min',
     baseline_requests: 'Baseline requests',
+    challenged_per_minute: 'UAM challenges / min',
+    challenge_ratio: 'UAM challenges vs usual traffic %',
+    baseline_edge_requests: 'Usual edge traffic / min',
     mitigated_per_minute: 'CF mitigated / min',
     baseline_mitigated: 'Baseline mitigated',
     threat_ratio: 'Excess threat ratio %',
     error_rate: '5xx share %',
+    origin_failure_rate: 'Origin no response %',
+    origin_latency_ms: 'Origin p95 response ms',
     unique_ips: 'Unique IPs',
     baseline_unique_ips: 'Baseline unique IPs',
     waf_events: 'WAF events',

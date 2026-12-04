@@ -13,6 +13,7 @@ use App\Services\AutoAttackModeEvaluator;
 use App\Services\CloudflareService;
 use Illuminate\Http\Client\Request;
 use Illuminate\Support\Carbon;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Sleep;
@@ -68,6 +69,15 @@ class FakeCloudflareZone
 
     /** @var array<string, int> Challenges issued by the security level, e.g. Under Attack Mode */
     public array $challenges = [];
+
+    /** @var array<string, int> Security level challenges within the baseline history */
+    public array $baselineChallenges = [];
+
+    /** @var array<string, int> 95th percentile origin response time in milliseconds */
+    public array $latency = [];
+
+    /** Deny the origin response time like a zone whose plan lacks it. */
+    public bool $latencyDenied = false;
 
     /** @var array<string, array<string, int>> minute => [ip => count] */
     public array $firewall = [];
@@ -148,6 +158,16 @@ class FakeCloudflareZone
                     ]]]);
                 }
 
+                if ($this->latencyDenied && str_contains($request['query'], 'originResponseDurationMsP95')) {
+                    $this->deniedQueries++;
+
+                    return Http::response(['data' => null, 'errors' => [[
+                        'message' => "zone 'zone-1' does not have access to the field 'originresponsedurationmsp95' from the path",
+                        'path' => ['viewer', 'zones', '0', 'latency'],
+                        'extensions' => ['code' => 'authz'],
+                    ]]]);
+                }
+
                 $isWindow = str_contains($request['query'], 'firewallEventsAdaptive');
 
                 if ($isWindow) {
@@ -164,10 +184,15 @@ class FakeCloudflareZone
                 $zone = [
                     'requests' => $this->groups($requests),
                     'mitigated' => $this->groups($isWindow ? $this->mitigated : $this->baselineMitigated),
+                    'challenged' => $this->groups($isWindow ? $this->challenges : $this->baselineChallenges),
                 ];
 
                 if ($isWindow) {
                     $zone['failed'] = $this->groups($this->failed);
+                    $zone['latency'] = collect($this->latency)
+                        ->map(fn (int $ms, string $minute) => ['quantiles' => ['originResponseDurationMsP95' => $ms], 'dimensions' => ['datetimeMinute' => $this->iso($minute)]])
+                        ->values()
+                        ->all();
 
                     // Raw events carry one sampled row per IP and minute, weighted by sampleInterval
                     $zone['firewall'] = collect($this->firewall)->flatMap(fn (array $ips, string $minute) => collect($ips)
@@ -642,20 +667,76 @@ test('a breach inside the quiet window restarts the countdown', function () {
     expect($this->zone->level)->toBe('high');
 });
 
-test("under attack mode's own challenges do not keep it active", function () {
+test("under attack mode's own challenges are not counted as requests", function () {
     $this->zone->level = 'under_attack';
     $project = autoAttackProject(firewallSettings: autoEnabledState(60));
     $this->zone->withBaseline(120, 500);
 
+    // Visitors without clearance yet: well below the zone's usual traffic
     foreach (range(1, 15) as $ago) {
         $this->zone->requests[minuteKey($ago)] = 500;
+        $this->zone->challenges[minuteKey($ago)] = 100;
+    }
+
+    runAutoAttackMode();
+
+    $metrics = attackState($project)['attack_mode_state']['metrics'];
+
+    expect($this->zone->level)->toBe('high')
+        ->and($metrics['requests_per_minute'])->toBe(500)
+        ->and($metrics['challenged_per_minute'])->toBe(100)
+        ->and($metrics['challenge_ratio'])->toEqual(20);
+});
+
+test('an attack still hitting the under attack mode challenge keeps an automatic mode active', function () {
+    $this->zone->level = 'under_attack';
+    $project = autoAttackProject(firewallSettings: autoEnabledState(60));
+    $this->zone->withBaseline(120, 500);
+
+    // Only the visitors who passed the challenge reach the origin, the attack keeps being challenged
+    foreach (range(1, 15) as $ago) {
+        $this->zone->requests[minuteKey($ago)] = 300;
         $this->zone->challenges[minuteKey($ago)] = 1500;
     }
 
     runAutoAttackMode();
 
+    expect($this->zone->level)->toBe('under_attack')
+        ->and(attackState($project)['attack_mode_state']['quiet_since'])->toBeNull();
+
+    // The attack fades: challenges drop below 75% of the usual 500 requests per minute
+    $this->travel(15)->minutes();
+
+    foreach (range(1, 15) as $ago) {
+        $this->zone->requests[minuteKey($ago)] = 300;
+        $this->zone->challenges[minuteKey($ago)] = 370;
+    }
+
+    runAutoAttackMode();
+
     expect($this->zone->level)->toBe('high')
-        ->and(attackState($project)['attack_mode_state']['metrics']['requests_per_minute'])->toBe(500);
+        ->and($project->attackModeEvents()->latest('id')->first()->action)->toBe('disabled');
+});
+
+test('the usual traffic for challenges includes the challenges of earlier attacks', function () {
+    $this->zone->level = 'under_attack';
+    autoAttackProject(firewallSettings: autoEnabledState(60));
+    // Under Attack Mode was on before: requests passing it were few, most traffic was challenged
+    $this->zone->withBaseline(120, 100);
+
+    foreach (array_keys($this->zone->baseline) as $minute) {
+        $this->zone->baselineChallenges[$minute] = 400;
+    }
+
+    foreach (range(1, 15) as $ago) {
+        $this->zone->requests[minuteKey($ago)] = 100;
+        $this->zone->challenges[minuteKey($ago)] = 300;
+    }
+
+    runAutoAttackMode();
+
+    // 300 challenges are 60% of the usual 500 edge requests
+    expect($this->zone->level)->toBe('high');
 });
 
 test('a steady background of mitigated requests does not keep an automatic mode active', function () {
@@ -683,8 +764,8 @@ test('the latest minutes are left out while cloudflare analytics catch up', func
         $this->zone->requests[minuteKey($ago)] = 500;
     }
 
-    // Minutes Cloudflare is still filling in: few requests so far, mitigations already counted
-    foreach ([1, 2] as $ago) {
+    // The minute that just ended, which Cloudflare is still filling in: few requests so far, mitigations already counted
+    foreach ([1] as $ago) {
         $minute = now()->startOfMinute()->subMinutes($ago)->format('Y-m-d H:i');
         $this->zone->requests[$minute] = 50;
         $this->zone->mitigated[$minute] = 40;
@@ -914,7 +995,7 @@ test('a depleted cloudflare analytics budget pauses queries until it recovers', 
         ->and(attackState($project)['attack_mode_state']['last_error'])->toBeNull();
 });
 
-test('only minutes not read before are queried from cloudflare', function () {
+test('only minutes not read before and the latest minutes are queried from cloudflare', function () {
     autoAttackProject(['quiet_window_minutes' => 60]);
     $this->zone->withBaseline(120, 50);
 
@@ -923,7 +1004,34 @@ test('only minutes not read before are queried from cloudflare', function () {
     runAutoAttackMode();
 
     expect($this->zone->windowQueries)->toHaveCount(2)
-        ->and(Carbon::parse($this->zone->windowQueries[1]['until'])->diffInMinutes(Carbon::parse($this->zone->windowQueries[1]['since'])))->toBe(-1.0);
+        ->and(Carbon::parse($this->zone->windowQueries[1]['since'])->diffInMinutes(Carbon::parse($this->zone->windowQueries[1]['until'])))
+        ->toEqual(AttackModeMetrics::ANALYTICS_REFRESH_MINUTES);
+});
+
+test('the latest minutes are read again so analytics cloudflare added late are picked up', function () {
+    $project = autoAttackProject();
+    $this->zone->withBaseline(120, 1000);
+    $cacheKey = 'attack_mode_minutes_'.AttackModeMetrics::CACHE_VERSION."_{$project->id}_".md5('zone-1');
+    $minute = minuteKey(1);
+
+    // Cloudflare has only counted part of the latest minute so far
+    $this->zone->requests[$minute] = 100;
+    runAutoAttackMode();
+
+    expect(Cache::get($cacheKey)[$minute]['requests'])->toBe(100);
+
+    $this->zone->requests[$minute] = 900;
+    $this->travel(1)->minutes();
+    runAutoAttackMode();
+
+    expect(Cache::get($cacheKey)[$minute]['requests'])->toBe(900);
+
+    // Once older than the refresh window the minute is final
+    $this->zone->requests[$minute] = 5000;
+    $this->travel(AttackModeMetrics::ANALYTICS_REFRESH_MINUTES)->minutes();
+    runAutoAttackMode();
+
+    expect(Cache::get($cacheKey)[$minute]['requests'])->toBe(900);
 });
 
 test('a security level read that keeps timing out is retried and audited once as a timeout', function () {
@@ -1097,7 +1205,7 @@ test('the auto attack mode page shows the current state and history', function (
 test('an origin failing at the usual request rate enables attack mode without a baseline spike', function () {
     $project = autoAttackProject();
     $this->zone->withBaseline(120, 1000);
-    failingOrigin($this->zone, [1, 2, 3]);
+    failingOrigin($this->zone, [1, 2]);
 
     runAutoAttackMode();
 
@@ -1119,7 +1227,7 @@ test('origin failures below the threshold or for too few minutes do not enable a
         ->and($this->zone->patches)->toBe(0);
 })->with([
     'below the failure threshold' => [[1, 2, 3], 0.15, 1000],
-    'fewer consecutive minutes' => [[1, 2], 0.8, 1000],
+    'fewer consecutive minutes' => [[1], 0.8, 1000],
     'below the request rate threshold' => [[1, 2, 3], 1.0, 250],
 ]);
 
@@ -1177,4 +1285,90 @@ test('an automatic mode stays on while the origin keeps failing requests', funct
     runAutoAttackMode();
 
     expect($this->zone->level)->toBe('under_attack');
+});
+
+test('a slow origin enables attack mode before it stops answering', function () {
+    $project = autoAttackProject();
+    $this->zone->withBaseline(120, 1000);
+
+    foreach ([1, 2] as $ago) {
+        $this->zone->requests[minuteKey($ago)] = 1500;
+        $this->zone->latency[minuteKey($ago)] = 21000;
+    }
+
+    runAutoAttackMode();
+
+    $state = attackState($project);
+
+    expect($this->zone->level)->toBe('under_attack')
+        ->and($state['attack_mode_state']['reason'])->toBe('The origin took 21s to answer 5% of requests (p95), at least 15s for 2 consecutive minutes.')
+        ->and($state['attack_mode_state']['metrics']['origin_latency_ms'])->toBe(21000);
+});
+
+test('a slow origin bypasses the re-enable cooldown after an automatic disable', function () {
+    $project = autoAttackProject(firewallSettings: [
+        'attack_mode' => false,
+        'attack_mode_state' => ['source' => AttackModeEvent::SOURCE_AUTOMATIC, 'auto_disabled_at' => now()->subMinutes(2)->toIso8601String()],
+    ]);
+    $this->zone->withBaseline(120, 1000);
+
+    foreach ([1, 2] as $ago) {
+        $this->zone->requests[minuteKey($ago)] = 1000;
+        $this->zone->latency[minuteKey($ago)] = 30000;
+    }
+
+    runAutoAttackMode();
+
+    expect($this->zone->level)->toBe('under_attack')
+        ->and(attackState($project)['attack_mode_state']['source'])->toBe('automatic');
+});
+
+test('a briefly or mildly slow origin does not enable attack mode', function (array $latency, int $requests) {
+    autoAttackProject();
+    $this->zone->withBaseline(120, 1000);
+
+    foreach ($latency as $ago => $ms) {
+        $this->zone->requests[minuteKey($ago)] = $requests;
+        $this->zone->latency[minuteKey($ago)] = $ms;
+    }
+
+    runAutoAttackMode();
+
+    expect($this->zone->level)->toBe('high')
+        ->and($this->zone->patches)->toBe(0);
+})->with([
+    'below the response time threshold' => [[1 => 9000, 2 => 9000], 1500],
+    'a single slow minute' => [[1 => 30000, 2 => 800], 1500],
+    'below the request rate threshold' => [[1 => 30000, 2 => 30000], 200],
+]);
+
+test('a slow origin keeps an automatic mode active', function () {
+    $this->zone->level = 'under_attack';
+    autoAttackProject(firewallSettings: autoEnabledState(60));
+    $this->zone->withBaseline(120, 1000);
+
+    foreach (range(1, 15) as $ago) {
+        $this->zone->requests[minuteKey($ago)] = 500;
+    }
+
+    $this->zone->latency[minuteKey(1)] = 20000;
+
+    runAutoAttackMode();
+
+    expect($this->zone->level)->toBe('under_attack');
+});
+
+test('zones without the origin response time are evaluated without it', function () {
+    $project = autoAttackProject();
+    $this->zone->latencyDenied = true;
+    $this->zone->withBaseline(120, 1000);
+    failingOrigin($this->zone, [1, 2]);
+
+    runAutoAttackMode();
+    $this->travel(1)->minutes();
+    runAutoAttackMode();
+
+    expect($this->zone->level)->toBe('under_attack')
+        ->and($this->zone->deniedQueries)->toBe(1)
+        ->and($project->attackModeEvents()->sole()->action)->toBe('enabled');
 });

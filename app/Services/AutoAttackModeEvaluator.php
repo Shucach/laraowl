@@ -30,13 +30,15 @@ class AutoAttackModeEvaluator
     public const OUTCOME_FAILED = 'failed';
 
     /**
-     * The WAF and origin failure criteria are critical and may bypass the re-enable cooldown.
+     * The WAF, origin failure and origin latency criteria are critical and may bypass the re-enable cooldown.
      */
     public const CRITERION_WAF_EVENTS = 'waf_events';
 
     public const CRITERION_ORIGIN_FAILURE = 'origin_failure';
 
-    public const CRITICAL_CRITERIA = [self::CRITERION_WAF_EVENTS, self::CRITERION_ORIGIN_FAILURE];
+    public const CRITERION_ORIGIN_LATENCY = 'origin_latency';
+
+    public const CRITICAL_CRITERIA = [self::CRITERION_WAF_EVENTS, self::CRITERION_ORIGIN_FAILURE, self::CRITERION_ORIGIN_LATENCY];
 
     public const CRITERION_TRAFFIC_SPIKE = 'traffic_spike';
 
@@ -207,7 +209,7 @@ class AutoAttackModeEvaluator
     }
 
     /**
-     * The first matching enable criterion; the critical WAF and origin failure criteria are checked first.
+     * The first matching enable criterion; the critical WAF and origin criteria are checked first.
      *
      * @param  array<string, bool|int|float>  $config
      * @param  array<string, mixed>  $snapshot
@@ -224,18 +226,36 @@ class AutoAttackModeEvaluator
             ];
         }
 
-        $spikeWindow = max(1, (int) $config['spike_window_minutes']);
-        $spikeMinutes = array_slice($snapshot['minutes'], -$spikeWindow, null, true);
+        $failureWindow = max(1, (int) $config['origin_failure_window_minutes']);
+        $failureMinutes = array_slice($snapshot['minutes'], -$failureWindow, null, true);
 
-        if (count($spikeMinutes) === $spikeWindow && $this->isOriginFailing($config, $spikeMinutes)) {
-            $latest = end($spikeMinutes);
+        if (count($failureMinutes) === $failureWindow && $this->isOriginFailing($config, $failureMinutes)) {
+            $latest = end($failureMinutes);
 
             return [
                 'criterion' => self::CRITERION_ORIGIN_FAILURE,
                 'label' => 'Origin failure',
-                'reason' => "The origin left {$latest['origin_failure_rate']}% of requests without a response (Cloudflare 499/5xx), at least {$config['origin_failure_rate_threshold']}% for {$spikeWindow} consecutive minutes.",
+                'reason' => "The origin left {$latest['origin_failure_rate']}% of requests without a response (Cloudflare 499/5xx), at least {$config['origin_failure_rate_threshold']}% for {$failureWindow} consecutive minutes.",
             ];
         }
+
+        $latencyWindow = max(1, (int) $config['origin_latency_window_minutes']);
+        $latencyMinutes = array_slice($snapshot['minutes'], -$latencyWindow, null, true);
+
+        if (count($latencyMinutes) === $latencyWindow && $this->isOriginSlow($config, $latencyMinutes)) {
+            $latest = end($latencyMinutes);
+            $seconds = round($latest['origin_latency_ms'] / 1000, 1);
+            $threshold = round($config['origin_latency_threshold_ms'] / 1000, 1);
+
+            return [
+                'criterion' => self::CRITERION_ORIGIN_LATENCY,
+                'label' => 'Slow origin',
+                'reason' => "The origin took {$seconds}s to answer 5% of requests (p95), at least {$threshold}s for {$latencyWindow} consecutive minutes.",
+            ];
+        }
+
+        $spikeWindow = max(1, (int) $config['spike_window_minutes']);
+        $spikeMinutes = array_slice($snapshot['minutes'], -$spikeWindow, null, true);
 
         if (count($spikeMinutes) === $spikeWindow) {
             $signals = [];
@@ -304,6 +324,27 @@ class AutoAttackModeEvaluator
     }
 
     /**
+     * Whether the origin answered too slowly in every given minute, above the request rate threshold.
+     *
+     * The response time climbs a minute or more before the origin stops
+     * answering, so this criterion fires before visitors see errors.
+     *
+     * @param  array<string, bool|int|float>  $config
+     * @param  array<string, array<string, int|float>>  $minutes
+     */
+    protected function isOriginSlow(array $config, array $minutes): bool
+    {
+        foreach ($minutes as $minute) {
+            if ($minute['requests'] <= $config['request_rate_threshold']
+                || ($minute['origin_latency_ms'] ?? 0) < $config['origin_latency_threshold_ms']) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /**
      * The supporting signal of a spiking minute, or null when the minute is not an attack.
      *
      * @param  array<string, bool|int|float>  $config
@@ -337,6 +378,11 @@ class AutoAttackModeEvaluator
      * Any new high/critical WAF event inside the quiet window breaks the run.
      * The 5xx threshold also applies to requests the origin left unanswered.
      *
+     * The challenges of an active Under Attack Mode must also fall below their
+     * share of the zone's usual edge traffic: an attack the mode keeps away
+     * from the origin leaves the passing requests quiet, but goes on hitting
+     * the challenge. Without a baseline the absolute request rate applies.
+     *
      * @param  array<string, bool|int|float>  $config
      * @param  array<string, mixed>  $snapshot
      */
@@ -350,13 +396,19 @@ class AutoAttackModeEvaluator
             ? $snapshot['baseline_requests'] * $config['quiet_request_multiplier']
             : $config['quiet_request_rate_threshold'];
 
+        $challengeLimit = ($snapshot['baseline_edge_requests'] ?? null) !== null
+            ? $snapshot['baseline_edge_requests'] * $config['quiet_challenge_ratio_threshold'] / 100
+            : $config['quiet_request_rate_threshold'];
+
         $since = null;
 
         foreach (array_reverse($snapshot['minutes'], true) as $key => $minute) {
             $isQuiet = $minute['requests'] < $requestLimit
+                && ($minute['challenged'] ?? 0) < $challengeLimit
                 && $minute['threat_ratio'] < $config['quiet_threat_ratio_threshold']
                 && $minute['error_rate'] < $config['quiet_error_rate_threshold']
-                && ($minute['origin_failure_rate'] ?? 0) < $config['quiet_error_rate_threshold'];
+                && ($minute['origin_failure_rate'] ?? 0) < $config['quiet_error_rate_threshold']
+                && ($minute['origin_latency_ms'] ?? 0) < $config['origin_latency_threshold_ms'];
 
             if (! $isQuiet) {
                 break;
@@ -385,11 +437,15 @@ class AutoAttackModeEvaluator
             'minute' => $latestKey,
             'requests_per_minute' => $latest['requests'] ?? 0,
             'baseline_requests' => $snapshot['baseline_requests'],
+            'challenged_per_minute' => $latest['challenged'] ?? 0,
+            'challenge_ratio' => $latest['challenge_ratio'] ?? null,
+            'baseline_edge_requests' => $snapshot['baseline_edge_requests'] ?? null,
             'mitigated_per_minute' => $latest['mitigated'] ?? 0,
             'baseline_mitigated' => $snapshot['baseline_mitigated'],
             'threat_ratio' => $latest['threat_ratio'] ?? 0,
             'error_rate' => $latest['error_rate'] ?? 0,
             'origin_failure_rate' => $latest['origin_failure_rate'] ?? 0,
+            'origin_latency_ms' => $latest['origin_latency_ms'] ?? 0,
             'unique_ips' => $latest['unique_ips'] ?? 0,
             'baseline_unique_ips' => $snapshot['baseline_unique_ips'],
             'waf_events' => $snapshot['waf_events'],

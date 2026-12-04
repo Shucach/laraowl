@@ -33,6 +33,9 @@ class AttackModeService
         'threat_ratio_threshold' => 10,
         'error_rate_threshold' => 10,
         'origin_failure_rate_threshold' => 20,
+        'origin_failure_window_minutes' => 2,
+        'origin_latency_threshold_ms' => 15000,
+        'origin_latency_window_minutes' => 2,
         'unique_ip_multiplier' => 3,
         'waf_events_threshold' => 20,
         'waf_unique_ips_threshold' => 5,
@@ -45,6 +48,7 @@ class AttackModeService
         'quiet_request_rate_threshold' => 150,
         'quiet_threat_ratio_threshold' => 2,
         'quiet_error_rate_threshold' => 3,
+        'quiet_challenge_ratio_threshold' => 75,
         'manual_cooldown_minutes' => 30,
         'reenable_cooldown_minutes' => 10,
     ];

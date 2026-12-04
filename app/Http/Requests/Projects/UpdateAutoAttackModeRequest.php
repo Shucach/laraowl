@@ -32,6 +32,9 @@ class UpdateAutoAttackModeRequest extends FormRequest
             'threat_ratio_threshold' => ['required', 'numeric', 'min:0', 'max:100'],
             'error_rate_threshold' => ['required', 'numeric', 'min:0', 'max:100'],
             'origin_failure_rate_threshold' => ['required', 'numeric', 'min:1', 'max:100'],
+            'origin_failure_window_minutes' => ['required', 'integer', 'min:1', 'max:60'],
+            'origin_latency_threshold_ms' => ['required', 'integer', 'min:1000', 'max:600000'],
+            'origin_latency_window_minutes' => ['required', 'integer', 'min:1', 'max:60'],
             'unique_ip_multiplier' => ['required', 'numeric', 'min:1', 'max:100'],
             'waf_events_threshold' => ['required', 'integer', 'min:1', 'max:100000'],
             'waf_unique_ips_threshold' => ['required', 'integer', 'min:1', 'max:100000'],
@@ -44,6 +47,7 @@ class UpdateAutoAttackModeRequest extends FormRequest
             'quiet_request_rate_threshold' => ['required', 'integer', 'min:1', 'max:10000000'],
             'quiet_threat_ratio_threshold' => ['required', 'numeric', 'min:0', 'max:100'],
             'quiet_error_rate_threshold' => ['required', 'numeric', 'min:0', 'max:100'],
+            'quiet_challenge_ratio_threshold' => ['required', 'numeric', 'min:1', 'max:1000'],
             'manual_cooldown_minutes' => ['required', 'integer', 'min:0', 'max:1440'],
             'reenable_cooldown_minutes' => ['required', 'integer', 'min:0', 'max:1440'],
         ];

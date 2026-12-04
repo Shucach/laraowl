@@ -24,8 +24,13 @@ use Throwable;
  * beyond the zone's usual volume, so rules that block bots or countries around
  * the clock do not read as an attack.
  *
- * The origin failure rate is also read at the edge: an overloaded origin stops
- * answering before its requests ever reach Laraowl telemetry.
+ * The origin failure rate and latency are also read at the edge: an
+ * overloaded origin slows down and then stops answering before its requests
+ * ever reach Laraowl telemetry.
+ *
+ * Challenges issued by Under Attack Mode itself are counted on their own and
+ * set against the zone's usual edge traffic, which tells whether an attack is
+ * still hitting the zone while the mode keeps it away from the origin.
  */
 class AttackModeMetrics
 {
@@ -56,8 +61,21 @@ class AttackModeMetrics
 
     /**
      * Most recent completed minutes left out of the snapshot, as Cloudflare's analytics still fill them in.
+     *
+     * Adaptive analytics hold a minute about a minute after it ends, so the
+     * minute that just ended is the only one left out.
      */
-    public const ANALYTICS_DELAY_MINUTES = 3;
+    public const ANALYTICS_DELAY_MINUTES = 1;
+
+    /**
+     * Latest snapshot minutes read again on the next run, so analytics Cloudflare added late are picked up.
+     */
+    public const ANALYTICS_REFRESH_MINUTES = 2;
+
+    /**
+     * Version of the cached minutes and baselines, raised whenever their shape changes so stale entries are not read.
+     */
+    public const CACHE_VERSION = 2;
 
     /**
      * Multiple of the median mitigated requests per minute still treated as the zone's usual volume.
@@ -81,12 +99,18 @@ class AttackModeMetrics
      * events are Laraowl's own and are counted up to $now.
      *
      * @param  array<string, bool|int|float>  $config
-     * @return array{minutes: array<string, array{requests: int, mitigated: int, threat_ratio: float, error_rate: float, origin_failure_rate: float, unique_ips: int, firewall_events: int, firewall_unique_ips: int}>, until: string, baseline_requests: float|null, baseline_mitigated: float|null, usual_mitigated: float, baseline_unique_ips: float|null, waf_events: int, waf_unique_ips: int, quiet_waf_events: int}|null
+     * @return array{minutes: array<string, array{requests: int, mitigated: int, challenged: int, threat_ratio: float, error_rate: float, origin_failure_rate: float, origin_latency_ms: int, challenge_ratio: float|null, unique_ips: int, firewall_events: int, firewall_unique_ips: int}>, until: string, baseline_requests: float|null, baseline_mitigated: float|null, baseline_edge_requests: float|null, usual_mitigated: float, baseline_unique_ips: float|null, waf_events: int, waf_unique_ips: int, quiet_waf_events: int}|null
      */
     public function snapshot(Project $project, array $config, CarbonInterface $now): ?array
     {
         $until = $now->copy()->startOfMinute()->subMinutes(self::ANALYTICS_DELAY_MINUTES);
-        $windowMinutes = max((int) $config['spike_window_minutes'], (int) $config['quiet_window_minutes'], 1);
+        $windowMinutes = max(
+            (int) $config['spike_window_minutes'],
+            (int) $config['quiet_window_minutes'],
+            (int) $config['origin_failure_window_minutes'],
+            (int) $config['origin_latency_window_minutes'],
+            1,
+        );
         $since = $until->copy()->subMinutes($windowMinutes);
 
         $traffic = $this->minuteTraffic($project, $since, $until);
@@ -107,6 +131,7 @@ class AttackModeMetrics
         }
 
         $usualMitigated = ($baseline['mitigated'] ?? 0) * self::MITIGATION_TOLERANCE;
+        $baselineEdgeRequests = $baseline['edge_requests'] ?? null;
         $minutes = [];
 
         for ($minute = $since->toImmutable(); $minute->lt($until); $minute = $minute->addMinute()) {
@@ -114,14 +139,18 @@ class AttackModeMetrics
             $requests = $traffic[$key]['requests'] ?? 0;
             $mitigated = $traffic[$key]['mitigated'] ?? 0;
             $failed = $traffic[$key]['failed'] ?? 0;
+            $challenged = $traffic[$key]['challenged'] ?? 0;
             $firewall = $traffic[$key]['firewall'] ?? ['count' => 0, 'ips' => []];
 
             $minutes[$key] = [
                 'requests' => $requests,
                 'mitigated' => $mitigated,
+                'challenged' => $challenged,
                 'threat_ratio' => $this->percentage(max(0, $mitigated - $usualMitigated), max($requests, $mitigated)),
                 'error_rate' => $errorRates[$key] ?? 0.0,
                 'origin_failure_rate' => $this->percentage(min($failed, $requests), $requests),
+                'origin_latency_ms' => $traffic[$key]['latency'] ?? 0,
+                'challenge_ratio' => $baselineEdgeRequests > 0 ? round($challenged / $baselineEdgeRequests * 100, 2) : null,
                 'unique_ips' => $uniqueIps[$key] ?? 0,
                 'firewall_events' => $firewall['count'],
                 'firewall_unique_ips' => count($firewall['ips']),
@@ -133,6 +162,7 @@ class AttackModeMetrics
             'until' => $until->toIso8601String(),
             'baseline_requests' => $baseline['requests'],
             'baseline_mitigated' => $baseline['mitigated'] ?? null,
+            'baseline_edge_requests' => $baselineEdgeRequests,
             'usual_mitigated' => $usualMitigated,
             'baseline_unique_ips' => $baseline['unique_ips'],
             'waf_events' => $waf['events'],
@@ -142,15 +172,18 @@ class AttackModeMetrics
     }
 
     /**
-     * Median requests, mitigated requests and unique IPs per minute over the
-     * last day, excluding the most recent minutes. A metric without enough
-     * history is null.
+     * Median requests, mitigated requests, edge requests and unique IPs per
+     * minute over the last day, excluding the most recent minutes. A metric
+     * without enough history is null.
      *
-     * @return array{requests: float|null, mitigated: float|null, unique_ips: float|null}|null
+     * Edge requests also count the challenges of an active Under Attack Mode,
+     * so the zone's usual traffic is not understated after long attacks.
+     *
+     * @return array{requests: float|null, mitigated: float|null, edge_requests: float|null, unique_ips: float|null}|null
      */
     public function baseline(Project $project, CarbonInterface $until): ?array
     {
-        $cacheKey = "attack_mode_baseline_{$project->id}";
+        $cacheKey = 'attack_mode_baseline_'.self::CACHE_VERSION."_{$project->id}";
 
         if (($cached = Cache::get($cacheKey)) !== null) {
             return $cached;
@@ -177,6 +210,7 @@ class AttackModeMetrics
             'requests' => $this->median($counts['requests']),
             // Minutes without a mitigated request are missing from the response
             'mitigated' => $this->median(array_map(fn (string $minute) => $counts['mitigated'][$minute] ?? 0, array_keys($counts['requests']))),
+            'edge_requests' => $this->median(array_map(fn (string $minute) => $counts['requests'][$minute] + ($counts['challenged'][$minute] ?? 0), array_keys($counts['requests']))),
             'unique_ips' => $this->median($uniqueIps),
         ];
 
@@ -189,20 +223,22 @@ class AttackModeMetrics
     /**
      * Cloudflare traffic per minute between $since and $until, or null when it cannot be read.
      *
-     * Minutes before $until are complete, so they are cached and only the
-     * minutes not seen yet are queried. This keeps each run to a few minutes
-     * of analytics instead of the whole quiet window, well within Cloudflare's
-     * GraphQL rate limit budget.
+     * Minutes read before are cached and only the minutes not seen yet are
+     * queried, together with the latest ANALYTICS_REFRESH_MINUTES, which
+     * Cloudflare may still have been filling in. This keeps each run to a few
+     * minutes of analytics instead of the whole quiet window, well within
+     * Cloudflare's GraphQL rate limit budget.
      *
-     * @return array<string, array{requests: int, mitigated: int, failed?: int, firewall: array{count: int, ips: array<int, string>}}>|null
+     * @return array<string, array{requests: int, mitigated: int, challenged?: int, failed?: int, latency?: int, firewall: array{count: int, ips: array<int, string>}}>|null
      */
     protected function minuteTraffic(Project $project, CarbonInterface $since, CarbonInterface $until): ?array
     {
-        $cacheKey = "attack_mode_minutes_{$project->id}_".md5($project->settings['cloudflare']['zone_id'] ?? '');
+        $cacheKey = 'attack_mode_minutes_'.self::CACHE_VERSION."_{$project->id}_".md5($project->settings['cloudflare']['zone_id'] ?? '');
         $cached = Cache::get($cacheKey, []);
         $fetchFrom = $since->toImmutable();
+        $refreshFrom = $until->toImmutable()->subMinutes(self::ANALYTICS_REFRESH_MINUTES);
 
-        while ($fetchFrom->lt($until) && isset($cached[$fetchFrom->format('Y-m-d H:i')])) {
+        while ($fetchFrom->lt($until) && $fetchFrom->lt($refreshFrom) && isset($cached[$fetchFrom->format('Y-m-d H:i')])) {
             $fetchFrom = $fetchFrom->addMinute();
         }
 
@@ -218,7 +254,9 @@ class AttackModeMetrics
                 $cached[$key] = [
                     'requests' => $traffic['requests'][$key] ?? 0,
                     'mitigated' => $traffic['mitigated'][$key] ?? 0,
+                    'challenged' => $traffic['challenged'][$key] ?? 0,
                     'failed' => $traffic['failed'][$key] ?? 0,
+                    'latency' => $traffic['latency'][$key] ?? 0,
                     'firewall' => $traffic['firewall'][$key] ?? ['count' => 0, 'ips' => []],
                 ];
             }
